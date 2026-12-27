@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
-VERSION = "3.0.1"
+VERSION = "3.0.5"
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -96,6 +96,11 @@ def is_translatable(s: str) -> bool:
     if re.match(r"^<(!DOCTYPE|\?xml|[A-Za-z/])", t) and ">" in t:
         return False
     if t.startswith("HTTP/") or re.match(r"^[A-Z][a-z]+:\s", t) and t.startswith(("Server:", "Content-Type:", "Date:")):
+        return False
+    # baris kode shell yang dievaluasi (dircolors, lesspipe, dll.) HARUS tetap apa adanya
+    if re.match(r"^\s*(?:export|declare|typeset|unset|alias|unalias|eval|source|\.)\s+", t):
+        return False
+    if re.match(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=", t) and (";" in t or "export " in t):
         return False
     # baris tanpa spasi biasanya nama file/flag/identifier, kecuali judul seperti "OPTIONS:"
     if not re.search(r"\s", t) and not re.match(r"^[A-Za-z]{2,}:$", t):
@@ -760,6 +765,58 @@ def parse_alias_flags(lines):
     return flags
 
 
+IDTOOLS_PATH_MARK = "idtools/shims"
+IDTOOLS_RC_COMMENT = "# idtools: terjemah otomatis semua perintah"
+
+
+def set_path_in_rc(rc, shim_dir, prepend=False):
+    """Pasang satu baris PATH shim yang benar; buang baris idtools lama/yang tidak aktif."""
+    try:
+        if not os.path.exists(rc):
+            parent = os.path.dirname(rc)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            txt = ""
+        else:
+            txt = open(rc, encoding="utf-8", errors="ignore").read()
+        kept = [l for l in txt.splitlines(True)
+                if not (IDTOOLS_PATH_MARK in l and ("export PATH" in l or "PATH=" in l))
+                and IDTOOLS_RC_COMMENT not in l]
+        line = f'export PATH="{shim_dir}:$PATH"\n'
+        if any(l.strip() == line.strip() for l in kept):
+            return
+        block = IDTOOLS_RC_COMMENT + "\n" + line
+        new = block + "".join(kept) if prepend else "".join(kept).rstrip("\n") + "\n" + block
+        with open(rc, "w", encoding="utf-8") as f:
+            f.write(new)
+    except OSError:
+        pass
+
+
+def set_path_in_environment(shim_dir):
+    """Untuk sesi login GUI/terminal (PAM), /etc/environment tidak mendukung $PATH."""
+    rc = "/etc/environment"
+    try:
+        txt = open(rc, encoding="utf-8", errors="ignore").read() if os.path.exists(rc) else ""
+        lines = []
+        for l in txt.splitlines():
+            if l.startswith("PATH=") and IDTOOLS_PATH_MARK in l:
+                continue
+            lines.append(l)
+        base = next((l[5:].strip().strip('"') for l in lines if l.startswith("PATH=")),
+                    "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games")
+        parts = [p for p in base.split(":") if p and IDTOOLS_PATH_MARK not in p]
+        if shim_dir not in parts:
+            parts.insert(0, shim_dir)
+        lines = [f'PATH="{":".join(parts)}"' if l.startswith("PATH=") else l for l in lines]
+        if not any(l.startswith("PATH=") for l in lines):
+            lines.append(f'PATH="{":".join(parts)}"')
+        with open(rc, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
 def install_shims(mode="auto"):
     idtools_path = os.path.realpath(__file__)
     bins = scan_binaries()
@@ -833,35 +890,31 @@ def install_shims(mode="auto"):
                 created += 1
             except OSError:
                 pass
-    line = f'export PATH="{SHIM_DIR}:$PATH"'
     if SHIM_DIR == SYSTEM_SHIM_DIR:
-        # system-wide: berlaku untuk SEMUA pengguna di Parrot / Kali
-        for rc in ("/etc/profile.d/idtools.sh", "/etc/bash.bashrc"):
-            try:
-                txt = open(rc, "r", encoding="utf-8").read() if os.path.exists(rc) else ""
-                if SHIM_DIR not in txt:
-                    with open(rc, "a", encoding="utf-8") as f:
-                        f.write("\n# idtools: terjemah otomatis semua perintah (semua pengguna)\n" + line + "\n")
-            except OSError:
-                pass
+        # system-wide: berlaku untuk SEMUA pengguna & SEMUA shell (bash, zsh, login, GUI)
+        system_rcs = ["/etc/profile.d/idtools.sh", "/etc/bash.bashrc", "/etc/zsh/zshenv"]
+        for rc in system_rcs:
+            set_path_in_rc(rc, SHIM_DIR)
+        set_path_in_environment(SHIM_DIR)
+        import glob as _glob
+        user_rcs = []
+        for home in ["/root"] + sorted(_glob.glob("/home/*")):
+            for name in (".bashrc", ".profile", ".zshrc"):
+                p = os.path.join(home, name)
+                if os.path.exists(p) or name in (".bashrc", ".zshrc"):
+                    user_rcs.append(p)
+        for rc in user_rcs:
+            # taruh di AKHIR file agar menang atas PATH hardcoded kullan (mis. .bashrc Parrot)
+            set_path_in_rc(rc, SHIM_DIR)
         print(f"[+] Terpasang {created} penerjemah otomatis (SEMUA PENGGUNA) di {SHIM_DIR}")
-        print("[+] Aktif lewat /etc/profile.d/idtools.sh & /etc/bash.bashrc")
+        print("[+] Aktif untuk bash & zsh lewat /etc/profile.d/idtools.sh, /etc/bash.bashrc, /etc/zsh/zshenv")
     else:
-        for rc in (os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.profile")):
-            try:
-                txt = open(rc, "r", encoding="utf-8").read() if os.path.exists(rc) else ""
-                if SHIM_DIR not in txt:
-                    with open(rc, "w", encoding="utf-8") as f:
-                        f.write("# idtools: terjemah otomatis semua perintah\n" + line + "\n" + txt)
-            except OSError:
-                pass
-        try:
-            with open("/etc/profile.d/idtools.sh", "w", encoding="utf-8") as f:
-                f.write("# idtools: terjemah otomatis semua perintah\n" + line + "\n")
-        except OSError:
-            pass
+        # installasi user/Termux: TIDAK PERNAH menulis /etc/*
+        for rc in (os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.profile"),
+                   os.path.expanduser("~/.zshrc")):
+            set_path_in_rc(rc, SHIM_DIR)
         print(f"[+] Terpasang {created} penerjemah otomatis di {SHIM_DIR}")
-        print("[+] PATH ditambahkan di ~/.bashrc (jalankan: source ~/.bashrc)")
+        print("[+] PATH ditambahkan di ~/.bashrc & ~/.zshrc (jalankan: source ~/.bashrc)")
     print("[+] Coba langsung: nuclei -help  |  nuclei -u https://target  |  nmap --help  |  msfconsole")
 
 
@@ -876,17 +929,31 @@ def remove_shims():
                     removed += 1
             except OSError:
                 pass
-    rcs = [os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.profile")]
+    rcs = [os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.profile"),
+           os.path.expanduser("~/.zshrc")]
     if os.geteuid() == 0:
-        rcs += ["/etc/profile.d/idtools.sh", "/etc/bash.bashrc"]
+        import glob as _glob
+        rcs += ["/etc/profile.d/idtools.sh", "/etc/bash.bashrc", "/etc/zsh/zshenv"]
+        for home in ["/root"] + sorted(_glob.glob("/home/*")):
+            for name in (".bashrc", ".profile", ".zshrc"):
+                rcs.append(os.path.join(home, name))
     for rc in rcs:
         try:
             if not os.path.exists(rc):
                 continue
             lines = [l for l in open(rc, encoding="utf-8").read().splitlines(True)
-                     if SHIM_DIR not in l and "idtools: terjemah otomatis" not in l]
+                     if not (IDTOOLS_PATH_MARK in l and ("export PATH" in l or "PATH=" in l))
+                     and IDTOOLS_RC_COMMENT not in l]
             with open(rc, "w", encoding="utf-8") as f:
                 f.writelines(lines)
+        except OSError:
+            pass
+    if os.geteuid() == 0 and os.path.exists("/etc/environment"):
+        try:
+            lines = [l for l in open("/etc/environment", encoding="utf-8").read().splitlines()
+                     if not (IDTOOLS_PATH_MARK in l and l.startswith("PATH="))]
+            with open("/etc/environment", "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
         except OSError:
             pass
     print(f"[-] Dihapus {removed} penerjemah otomatis.")
@@ -897,8 +964,11 @@ def self_test():
     load_cache()
     hasil = translate_text("Connected to msf. Connection type: postgresql.", "en", "id", 8)
     print(f"[+] Hasil: {hasil}")
-    print(f"[+] Shim: {SHIM_DIR}")
-    for d in dict.fromkeys([SHIM_DIR, SYSTEM_SHIM_DIR, USER_SHIM_DIR]):
+    path_dirs = os.environ.get("PATH", "").split(os.pathsep)
+    active = next((d for d in path_dirs if d in (SHIM_DIR, SYSTEM_SHIM_DIR, USER_SHIM_DIR)
+                   and os.path.isdir(d)), SHIM_DIR)
+    print(f"[+] Shim aktif: {active}")
+    for d in dict.fromkeys([active, SHIM_DIR, SYSTEM_SHIM_DIR, USER_SHIM_DIR]):
         if os.path.isdir(d):
             print(f"[+] Jumlah shim di {d}: {len(os.listdir(d))}")
     save_cache()

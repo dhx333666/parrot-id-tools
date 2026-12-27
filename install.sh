@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# idtools 2.3.0 — pemasang penerjemah otomatis SEMUA alat ke Bahasa Indonesia
+# idtools 3.0.5 — pemasang penerjemah otomatis SEMUA alat ke Bahasa Indonesia
 # Mendukung Parrot OS, Kali Linux, Debian/Ubuntu, dan Termux (Android).
+# IDTOOLS_ACTIVE=1 mencegah terjemahan output perintah saat instalasi (mis. dircolors).
 set -euo pipefail
+export IDTOOLS_ACTIVE=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$ROOT_DIR/bin/idtools"
@@ -49,7 +51,8 @@ if [ "$(id -u)" -eq 0 ]; then
   echo "[*] Memasang penerjemah otomatis untuk SEMUA alat & SEMUA pengguna..."
   /usr/local/bin/idtools --pasang-shim
   echo
-  echo "[✓] Selesai (system-wide). Jalankan: source /etc/profile.d/idtools.sh"
+  echo "[✓] Selesai (system-wide, bash & zsh, semua pengguna)."
+  echo "    Untuk terminal yang sudah terbuka, jalankan: source /etc/profile.d/idtools.sh"
   echo "    Coba langsung: nuclei -help | nuclei -u https://target | nmap --help | msfconsole"
 else
   install_to "$HOME/.local/bin/idtools"
