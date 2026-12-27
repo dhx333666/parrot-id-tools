@@ -104,6 +104,13 @@ idtools terjemahkan en "HOST AKTIF DAN PORT TERBUKA"      # paksa ke Inggris
 - **`git`, `gh`, `git-lfs`, `tig` & alat sistem/pemantauan** (`ps`, `top`, `htop`, `timeout`, `watch`, `strace`, `lsof`, `free`, `dmesg`, `clear`, dll.) juga **tidak dibungkus** — output teknis, manajemen proses, dan prompt interaktif (mis. kredensial git) tidak pernah terganggu.
 - **Animasi/progress bar** (carriage return `\r`, spinner, `45.2/100 MB`, `50%`) pada tool apa pun otomatis **diteruskan mentah** (tidak diterjemahkan) agar tidak rusak.
 
+### Mengatasi error `$'\r': command not found`
+Error itu muncul bila ada file shell (mis. `install.sh`, `~/.bashrc`) yang tersimpan dengan akhiran baris Windows (CRLF) — biasanya karena pernah diedit di Windows. Solusi:
+```bash
+sed -i 's/\r$//' install.sh   # atau file mana pun yang kena
+idtools --pasang-shim         # versi 3.1.3+ otomatis membersihkan CR dari file rc yang dikelolanya
+```
+
 ## Publikasi ke GitHub (untuk dipakai banyak orang)
 Lihat **[PANDUAN_GITHUB.md](PANDUAN_GITHUB.md)**.
 

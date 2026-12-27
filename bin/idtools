@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
-VERSION = "3.1.2"
+VERSION = "3.1.3"
 _NET_FAILS = 0  # hitungan fetch gagal berturut-turut (DNS/tarpit mati -> offline)
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
@@ -998,6 +998,8 @@ def set_path_in_rc(rc, shim_dir, prepend=False):
             return
         block = IDTOOLS_RC_COMMENT + "\n" + line
         new = block + "".join(kept) if prepend else "".join(kept).rstrip("\n") + "\n" + block
+        # penyembuh: CR/CRLF di file rc bash selalu bikin error "$'\r': command not found"
+        new = new.replace("\r\n", "\n").replace("\r", "\n")
         with open(rc, "w", encoding="utf-8") as f:
             f.write(new)
     except OSError:
@@ -1023,7 +1025,7 @@ def set_path_in_environment(shim_dir):
         if not any(l.startswith("PATH=") for l in lines):
             lines.append(f'PATH="{":".join(parts)}"')
         with open(rc, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+            f.write("\n".join(l.rstrip("\r") for l in lines) + "\n")
     except OSError:
         pass
 
