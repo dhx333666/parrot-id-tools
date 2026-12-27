@@ -48,12 +48,18 @@ Bila belum login GitHub CLI di perangkat baru:
 gh auth login        # pilih: GitHub.com → HTTPS → Login with a web browser
 ```
 
-## 3. Pasang ulang / hapus
+## 3. Pasang ulang / hapus / ganti bahasa
 ```bash
 idtools --pasang-shim      # pasang ulang shim (mis. setelah install tool baru)
 idtools --hapus-shim       # hapus seluruh penerjemah otomatis
 idtools --cektest          # uji cepat penerjemah
+
+bahasa id                  # output alat -> Bahasa Indonesia (default)
+bahasa en                  # output alat -> tampil asli (Inggris, tanpa terjemahan)
+bahasa toggle              # bolak-balik
+idtools terjemahkan "teks" # terjemahkan teks bebas EN<->ID
 ```
+> `npm install`, `pip install`, `apt upgrade`, dll. berjalan natural (animasi/progress bar tidak terganggu) karena package manager sengaja tidak dibungkus shim.
 
 ## 4. Catatan untuk pengguna
 - Membutuhkan koneksi internet untuk terjemahan penuh; saat offline output tetap tampil asli tanpa error.

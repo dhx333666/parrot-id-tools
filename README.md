@@ -76,11 +76,32 @@ idtools --no-translate nmap --help   # jalankan tanpa terjemahan
 idtools --mode parrot -- apt update  # paksa jalankan di Parrot (dari Termux)
 ```
 
+## Ganti Bahasa: Indonesia ↔ Inggris (nyata & tersimpan)
+Selain otomatis diterjemahkan ke Indonesia, Anda bisa **mematikan/mengubah bahasa** kapan saja. Pengaturan tersimpan permanen per pengguna (`~/.config/idtools/bahasa`) dan langsung memengaruhi **semua alat**:
+
+```bash
+bahasa              # atau: idtools bahasa        -> lihat bahasa aktif
+bahasa id           # mode Indonesia: keluaran alat DITERJEMAHKAN (default)
+bahasa en           # mode Inggris: keluaran alat TAMPIL ASLI (mentah, tanpa terjemahan)
+bahasa toggle       # bolak-balik Indonesia <-> Inggris
+```
+
+Terjemahkan teks bebas dua arah (deteksi bahasa otomatis):
+```bash
+idtools terjemahkan "Scan completed, 1 match found"        # EN -> ID
+idtools terjemahkan "Pemindaian selesai, 1 temuan"         # ID -> EN (otomatis)
+idtools terjemahkan en "HOST AKTIF DAN PORT TERBUKA"      # paksa ke Inggris
+```
+
+> Di mode `en`, keluaran diteruskan **100% mentah** (warna, progress bar, dan animasi utuh) — cocok saat Anda ingin output asli alat.
+
 ## Catatan penting
 - **Butuh internet** untuk terjemahan penuh; bila offline atau layanan terjemahan sedang membatasi (`HTTP 429`), cache + kamus darurat tetap menampilkan terjemahan sebagian besar istilah umum tanpa error dan tanpa memperlambat perintah.
 - Nama perintah & flag tetap asli agar semua skrip/tool tetap bekerja; yang diterjemahkan adalah **teks bantuan, log, dan hasil**.
 - Data mesin (JSON mentah, hex, tag HTML, URL, IP) sengaja dilindungi agar tidak rusak.
 - Shim infrastruktur inti (`bash`, `sh`, `python3`, `sudo`, `proot`, `apt`, `pactl`, dll.) tidak dibungkus agar sistem tetap stabil — **semua tool pengguna/keamanan dibungkus**.
+- **Package manager & installer** (`npm`, `npx`, `yarn`, `pnpm`, `bun`, `pip`, `pipx`, `conda`, `cargo`, `rustup`, `go`, `gem`, `composer`, `brew`, `snap`, `flatpak`, `msfupdate`, dll.) **sengaja TIDAK dibungkus** — jadi `npm install`, `pip install`, `apt upgrade`, dll. berjalan **100% natural**: animasi, progress bar, spinner, dan prompt interaktif lancar tanpa gangguan terjemahan.
+- **Animasi/progress bar** (carriage return `\r`, spinner, `45.2/100 MB`, `50%`) pada tool apa pun otomatis **diteruskan mentah** (tidak diterjemahkan) agar tidak rusak.
 
 ## Publikasi ke GitHub (untuk dipakai banyak orang)
 Lihat **[PANDUAN_GITHUB.md](PANDUAN_GITHUB.md)**.
