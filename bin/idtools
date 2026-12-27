@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
-VERSION = "3.1.3"
+VERSION = "3.1.4"
 _NET_FAILS = 0  # hitungan fetch gagal berturut-turut (DNS/tarpit mati -> offline)
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
@@ -44,7 +44,7 @@ SHIM_MARKER = "# idtools-shim"
 
 # Perintah infrastruktur yang TIDAK dibungkus agar sistem/interpreter tidak rusak
 EXCLUDE = {
-    "idtools", "bahasa", "sh", "bash", "dash", "ash", "zsh", "fish", "csh", "tcsh",
+    "idtools", "bahasa", "en", "sh", "bash", "dash", "ash", "zsh", "fish", "csh", "tcsh",
     "env", "exec", "command", "builtin", "type", "which", "whereis",
     "true", "false", "test", "[", "[[", ":", "eval", "return", "exit",
     "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
@@ -94,7 +94,11 @@ BAHASA_LABEL = {"id": "Indonesia (id)", "en": "Inggris (en)"}
 
 
 def read_bahasa() -> str:
-    """Bahasa aktif: 'id' (terjemahkan ke Indonesia) atau 'en' (tampil asli)."""
+    """Bahasa aktif: 'id' (terjemahkan ke Indonesia) atau 'en' (tampil asli).
+    IDTOOLS_LANG=id|en dari environment MENIMPA file (dipakai perintah `id`/`en`)."""
+    env_lang = os.environ.get("IDTOOLS_LANG", "").strip().lower()
+    if env_lang in ("id", "en"):
+        return env_lang
     try:
         v = open(BAHASA_FILE, encoding="utf-8").read().strip().lower()
     except Exception:
@@ -1128,7 +1132,7 @@ def install_shims(mode="auto"):
             set_path_in_rc(rc, SHIM_DIR)
         print(f"[+] Terpasang {created} penerjemah otomatis di {SHIM_DIR}")
         print("[+] PATH ditambahkan di ~/.bashrc & ~/.zshrc (jalankan: source ~/.bashrc)")
-    print("[+] Coba langsung: nuclei -help  |  nuclei -u https://target  |  nmap --help  |  msfconsole")
+    print("[+] Coba langsung: id nmap --help  |  id nuclei -u https://target  |  en nmap --help (asli)")
 
 
 def remove_shims():
@@ -1205,6 +1209,11 @@ Contoh:
   idtools nmap --help         Jalankan + terjemahkan satu perintah
   idtools bahasa [id|en|toggle]  Ganti bahasa keluaran alat (Indonesia/Inggris)
   idtools terjemahkan "teks"     Terjemahkan teks bebas EN<->ID otomatis
+
+Paksa bahasa per-perintah (tanpa mengubah pengaturan `bahasa`):
+  id nmap --help              Paksa Bahasa Indonesia untuk perintah ini
+  id nuclei -u https://target Paksa Bahasa Indonesia untuk scan ini
+  en nmap --help              Paksa tampil asli (Inggris mentah)
 
 Setelah --pasang-shim, cukup ketik langsung:
   nuclei -help                -> bantuan Bahasa Indonesia

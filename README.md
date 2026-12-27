@@ -76,6 +76,19 @@ idtools --no-translate nmap --help   # jalankan tanpa terjemahan
 idtools --mode parrot -- apt update  # paksa jalankan di Parrot (dari Termux)
 ```
 
+## Paksa Bahasa Per-Perintah: `id` dan `en`
+Cara paling pasti: taruh **`id`** atau **`en`** di depan perintah apa pun. Bahasa di depan SELALU menang — tidak peduli pengaturan `bahasa`, tidak ada kemungkinan kembali ke Inggris atau bahasa tidak berubah:
+
+```bash
+id nmap -h                   # bantuan nmap -> PASTI Bahasa Indonesia
+id nmap -sV web.com          # hasil scan    -> PASTI Bahasa Indonesia
+id nuclei -u http://web.com  # hasil scan    -> PASTI Bahasa Indonesia
+id msfconsole                # Metasploit    -> Bahasa Indonesia
+en nmap -h                   # -> PASTI tampil asli (Inggris, 100% mentah)
+```
+
+`id`/`en` hanya berlaku untuk perintah itu saja — pengaturan permanen tetap lewat `bahasa id|en|toggle`. Nama `id` tetap aman: `id`, `id -u`, `id <nama-user>` (coreutils) berperilaku normal seperti bawaan Linux.
+
 ## Ganti Bahasa: Indonesia ↔ Inggris (nyata & tersimpan)
 Selain otomatis diterjemahkan ke Indonesia, Anda bisa **mematikan/mengubah bahasa** kapan saja. Pengaturan tersimpan permanen per pengguna (`~/.config/idtools/bahasa`) dan langsung memengaruhi **semua alat**:
 

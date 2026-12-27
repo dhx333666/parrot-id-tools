@@ -1,0 +1,30 @@
+#!/bin/sh
+# id / en — paksa bahasa keluaran alat PER-PERINTAH (tanpa mengubah `bahasa` permanen):
+#   id  nmap -h           -> bantuan nmap Bahasa Indonesia
+#   id  nmap -sV web.com  -> hasil scan Bahasa Indonesia
+#   id  nuclei -u http://web.com  -> hasil scan Bahasa Indonesia
+#   en  nmap -h           -> tampil asli (Inggris, 100% mentah)
+# Dipasang sebagai dua nama: `id` dan `en` (lihat install.sh).
+lang=$(basename "$0")
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || dir=/usr/local/bin
+IDTOOLS="$dir/idtools"
+[ -x "$IDTOOLS" ] || IDTOOLS=$(command -v idtools 2>/dev/null || echo /usr/local/bin/idtools)
+
+real_id() {
+  for p in /usr/bin/id /bin/id "${PREFIX:-/data/data/com.termux/files/usr}/bin/id"; do
+    [ -x "$p" ] && exec "$p" "$@"
+  done
+  echo "id: perintah id asli tidak ditemukan" >&2
+  exit 127
+}
+
+if [ "$lang" != "id" ]; then
+  [ $# -gt 0 ] || { echo "Cara pakai: en <alat> [argumen...]   contoh: en nmap -h" >&2; exit 2; }
+  exec env IDTOOLS_LANG=en "$IDTOOLS" -- "$@"
+fi
+
+# Nama `id` bentrok dengan coreutils: id, id -u, id --help, id <nama-user> tetap perilaku asli.
+[ $# -eq 0 ] && real_id "$@"
+[ "${1#-}" != "$1" ] && real_id "$@"
+command -v "$1" >/dev/null 2>&1 || real_id "$@"
+exec env IDTOOLS_LANG=id "$IDTOOLS" -- "$@"
