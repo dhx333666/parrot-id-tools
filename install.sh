@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# idtools 3.1.0 — pemasang penerjemah otomatis SEMUA alat ke Bahasa Indonesia
+# idtools 3.1.2 — pemasang penerjemah otomatis SEMUA alat ke Bahasa Indonesia
 # Mendukung Parrot OS, Kali Linux, Debian/Ubuntu, dan Termux (Android).
 # IDTOOLS_ACTIVE=1 mencegah terjemahan output perintah saat instalasi (mis. dircolors).
 set -euo pipefail

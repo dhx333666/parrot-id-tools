@@ -20,7 +20,8 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
-VERSION = "3.1.1"
+VERSION = "3.1.2"
+_NET_FAILS = 0  # hitungan fetch gagal berturut-turut (DNS/tarpit mati -> offline)
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -57,6 +58,7 @@ EXCLUDE = {
     "id", "whoami", "uname", "date", "hostname", "getconf", "dirname", "basename",
     "realpath", "readlink", "stat", "file", "mktemp", "install", "ldconfig",
     "update-alternatives", "dpkg", "debconf", "apt", "apt-get", "pkg",
+    "git", "gh", "git-lfs", "tig",  # interaktif/progress: jangan pernah di-shim
     "opencode", "pulseaudio", "pactl", "pacmd", "paplay", "pacat", "parec",
     "amixer", "alsactl", "aplay", "speaker-test",
 }
@@ -243,8 +245,23 @@ def restore_text(s: str, repl: dict) -> str:
     return s
 
 
+def _fetch_url(url: str, timeout: float, box: dict):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"Mozilla/5.0 idtools/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            box["raw"] = resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        box["err"] = e
+
+
 def fetch_translation(text: str, sl: str, tl: str, timeout: float) -> str:
-    """Minta terjemahan langsung ke provider (tanpa cache)."""
+    """Minta terjemahan langsung ke provider (tanpa cache).
+
+    Diberi batas TOTAL keras per panggilan: penyedia yang "tarpit"
+    (mengirim data menetes sehingga timeout soket terus ter-reset)
+    tidak bisa menggantung proses lagi — jatuh ke provider berikutnya
+    lalu ke fallback offline/kamus seperti desain.
+    """
     q = urllib.parse.quote(text)
     slq, tlq = urllib.parse.quote(sl), urllib.parse.quote(tl)
     providers = [
@@ -254,18 +271,36 @@ def fetch_translation(text: str, sl: str, tl: str, timeout: float) -> str:
          lambda d: d if isinstance(d, str) else "".join(
              item[0] if isinstance(item, list) else str(item) for item in (d or []) if item)),
     ]
+    total_deadline = time.monotonic() + timeout * 2.0 + 4.0  # batas total keras (~10 dtk)
+    global _NET_FAILS
+    if _NET_FAILS >= 3:
+        # DNS/tarpit mati total: jangan buang waktu per-baris — langsung offline
+        raise RuntimeError("jaringan dianggap mati (fallback offline aktif)")
     last = None
     for url, parse in providers:
-        req = urllib.request.Request(url, headers={"User-Agent": f"Mozilla/5.0 idtools/{VERSION}"})
+        sisa = total_deadline - time.monotonic()
+        if sisa <= 0:
+            break
+        box = {}
+        th = threading.Thread(target=_fetch_url, args=(url, timeout, box), daemon=True)
+        th.start()
+        th.join(sisa)
+        if th.is_alive():
+            last = TimeoutError("batas total fetch terlampaui (tarpit)")
+            continue
+        if "err" in box:
+            last = box["err"]
+            continue
+        raw = box.get("raw") or ""
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
             result = parse(json.loads(raw)) if raw.lstrip().startswith(("[", "{")) else raw
-            if result and result.strip():
-                return result
         except Exception as e:
             last = e
-            continue  # coba provider berikutnya (mis. gtx kena 429 -> dict-chrome-ex)
+            continue
+        if result and result.strip():
+            _NET_FAILS = 0  # sukses: reset hitungan gagal
+            return result
+    _NET_FAILS += 1  # gagal: setelah 3x, seluruh proses jatuh ke kamus offline
     raise last if last else RuntimeError("semua provider gagal")
 
 
@@ -544,8 +579,58 @@ def offline_fallback(text: str, do_phrases: bool = True) -> str:
     return post_naturalize(_GLOSSARY_RE.sub(_r, text))
 
 
+def _translate_group(group, lines, out, sl, tl, timeout, depth=0):
+    """Terjemahkan satu kelompok baris dalam 1 permintaan.
+
+    Bila Google membalas dengan jumlah baris yang tidak persis sama
+    (baris digabung/dipecah), kelompok DI-BAGI-DUA secara rekursif —
+    jauh lebih hemat permintaan daripada mengulang per-baris.
+    """
+    # beri nomor unik per placeholder agar antar-baris tidak bentrok
+    ren_entries, repl = [], {}
+    for gidx, (orig_idx, p, r) in enumerate(group):
+        ren = lambda s, g=gidx: re.sub(r"__IDT(\d+)__",
+                                       lambda m: f"__IDTB{g}_{m.group(1)}__", s)
+        p_ren = ren(p)
+        for k, v in r.items():
+            repl[ren(k)] = ren(v)
+        ren_entries.append((orig_idx, p, p_ren))
+    joined = "\n".join(pe[2] for pe in ren_entries)
+    tr = translate_chunk(joined, sl, tl, timeout)
+    parts = tr.split("\n")
+    if len(parts) == len(group):
+        for (orig_idx, p, _), part in zip(ren_entries, parts):
+            back = re.sub(r"__IDTB(\d+)_(\d+)__", lambda m: f"__IDT{m.group(2)}__", part)
+            CACHE[p] = back
+            out[orig_idx] = post_naturalize(restore_text(back, repl))
+        return
+    if len(group) > 4 and depth < 4:
+        mid = len(group) // 2
+        for half in (group[:mid], group[mid:]):
+            try:
+                _translate_group(half, lines, out, sl, tl, timeout, depth + 1)
+            except Exception:
+                _translate_per_line(half, lines, out, sl, tl, timeout)
+        return
+    _translate_per_line(group, lines, out, sl, tl, timeout)
+
+
+def _translate_per_line(group, lines, out, sl, tl, timeout):
+    """Jaring pengaman terkecil: coba per-baris (pakai cache bila ada)."""
+    for orig_idx, p, r in group:
+        if p in CACHE:
+            out[orig_idx] = post_naturalize(restore_text(CACHE[p], r))
+            continue
+        try:
+            back = translate_chunk(p, sl, tl, timeout)
+            CACHE[p] = back
+            out[orig_idx] = post_naturalize(restore_text(back, r))
+        except Exception:
+            out[orig_idx] = lines[orig_idx]
+
+
 def translate_batch(lines, sl, tl, timeout):
-    """Terjemahkan sekumpulan baris dalam SATU permintaan; cache per baris dipakai ulang."""
+    """Terjemahkan sekumpulan baris; cache per baris dipakai ulang."""
     tasks = []  # (index, protected, repl)
     out = [None] * len(lines)
     for idx, ln in enumerate(lines):
@@ -556,6 +641,10 @@ def translate_batch(lines, sl, tl, timeout):
         p, _ = pre_naturalize(p, r, len(r))
         if p in CACHE:
             out[idx] = post_naturalize(restore_text(CACHE[p], r))
+        elif len(p) > MAX_CHUNK:
+            # baris raksasa (mis. daftar format hash john/socat): biarkan mentah —
+            # mencegah loop tak berujung & URL fetch yang kepanjangan
+            out[idx] = ln
         else:
             tasks.append((idx, p, r))
     pos = 0
@@ -563,28 +652,14 @@ def translate_batch(lines, sl, tl, timeout):
         group, size = [], 0
         while pos + len(group) < len(tasks):
             _, p, _ = tasks[pos + len(group)]
-            if size + len(p) + 1 > MAX_CHUNK:
-                break
+            if group and size + len(p) + 1 > MAX_CHUNK:
+                break  # group WAJIB berisi >=1 tugas agar pos selalu maju
             group.append(tasks[pos + len(group)])
             size += len(p) + 1
-        repl, protected = {}, []
-        for gidx, (_, p, r) in enumerate(group):
-            rename = lambda s: re.sub(r"__IDT(\d+)__",
-                                      lambda m: f"__IDTB{gidx}_{m.group(1)}__", s)
-            protected.append(rename(p))
-            for k, v in r.items():
-                repl[rename(k)] = rename(v)
-        joined = "\n".join(protected)
-        tr = translate_chunk(joined, sl, tl, timeout)
-        parts = tr.split("\n")
-        if len(parts) != len(group):
-            for gidx, (orig_idx, p, r) in enumerate(group):
-                out[orig_idx] = translate_text(lines[orig_idx], sl, tl, timeout)
-        else:
-            for gidx, (orig_idx, p, r) in enumerate(group):
-                back = re.sub(rf"__IDTB{gidx}_(\d+)__", r"__IDT\1__", parts[gidx])
-                CACHE[p] = back
-                out[orig_idx] = post_naturalize(restore_text(parts[gidx], repl))
+        try:
+            _translate_group(group, lines, out, sl, tl, timeout)
+        except Exception:
+            _translate_per_line(group, lines, out, sl, tl, timeout)
         pos += len(group)
     return out
 
@@ -1140,7 +1215,7 @@ Setelah --pasang-shim, cukup ketik langsung:
     ap.add_argument("--cektest", action="store_true", help="Uji penerjemah")
     ap.add_argument("--from", dest="sl", default="en", help="Bahasa sumber (default: en)")
     ap.add_argument("--to", dest="tl", default="id", help="Bahasa target (default: id)")
-    ap.add_argument("--timeout", type=float, default=5.0, help="Timeout jaringan (default: 5 detik)")
+    ap.add_argument("--timeout", type=float, default=3.0, help="Timeout jaringan (default: 3 detik)")
     ap.add_argument("--no-translate", action="store_true", help="Jalankan tanpa terjemahan")
     ap.add_argument("--pipe", action="store_true", help="Paksa mode pipe")
     ap.add_argument("--shell", action="store_true", help="Shell interaktif yang diterjemahkan")

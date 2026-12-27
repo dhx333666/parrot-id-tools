@@ -101,6 +101,7 @@ idtools terjemahkan en "HOST AKTIF DAN PORT TERBUKA"      # paksa ke Inggris
 - Data mesin (JSON mentah, hex, tag HTML, URL, IP) sengaja dilindungi agar tidak rusak.
 - Shim infrastruktur inti (`bash`, `sh`, `python3`, `sudo`, `proot`, `apt`, `pactl`, dll.) tidak dibungkus agar sistem tetap stabil — **semua tool pengguna/keamanan dibungkus**.
 - **Package manager & installer** (`npm`, `npx`, `yarn`, `pnpm`, `bun`, `pip`, `pipx`, `conda`, `cargo`, `rustup`, `go`, `gem`, `composer`, `brew`, `snap`, `flatpak`, `msfupdate`, dll.) **sengaja TIDAK dibungkus** — jadi `npm install`, `pip install`, `apt upgrade`, dll. berjalan **100% natural**: animasi, progress bar, spinner, dan prompt interaktif lancar tanpa gangguan terjemahan.
+- **`git`, `gh`, `git-lfs`, `tig` & alat sistem/pemantauan** (`ps`, `top`, `htop`, `timeout`, `watch`, `strace`, `lsof`, `free`, `dmesg`, `clear`, dll.) juga **tidak dibungkus** — output teknis, manajemen proses, dan prompt interaktif (mis. kredensial git) tidak pernah terganggu.
 - **Animasi/progress bar** (carriage return `\r`, spinner, `45.2/100 MB`, `50%`) pada tool apa pun otomatis **diteruskan mentah** (tidak diterjemahkan) agar tidak rusak.
 
 ## Publikasi ke GitHub (untuk dipakai banyak orang)
