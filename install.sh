@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# idtools 2.3.0 — pemasang penerjemah otomatis SEMUA alat ke Bahasa Indonesia
+# Mendukung Parrot OS, Kali Linux, Debian/Ubuntu, dan Termux (Android).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,11 +12,9 @@ if [ ! -f "$SRC" ]; then
 fi
 
 is_termux() {
-  [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]
-}
-
-is_root() {
-  [ "$(id -u)" -eq 0 ]
+  if [ -n "${TERMUX_VERSION:-}" ]; then return 0; fi
+  if [ -f /etc/debian_version ] || [ -f /etc/parrot-version ]; then return 1; fi
+  [ -d "/data/data/com.termux/files/usr/bin" ]
 }
 
 install_to() {
@@ -28,27 +28,35 @@ install_to() {
 if is_termux; then
   PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
   install_to "$PREFIX_DIR/bin/idtools"
-  # also install into Parrot if available
+  echo "[*] Memasang penerjemah otomatis untuk SEMUA alat Termux..."
+  "$PREFIX_DIR/bin/idtools" --pasang-shim
   if command -v proot-distro >/dev/null 2>&1 && proot-distro list 2>/dev/null | grep -q "parrot"; then
-    echo "[+] Mendeteksi Parrot (proot-distro), memasang di dalam Parrot..."
+    echo "[+] Mendeteksi container Parrot, memasang penerjemah system-wide di dalam Parrot..."
     proot-distro login parrot -- bash -lc 'mkdir -p /usr/local/bin && cat > /usr/local/bin/idtools && chmod 755 /usr/local/bin/idtools' < "$SRC"
-    proot-distro login parrot --user parrot -- bash -lc 'mkdir -p ~/bin && cp /usr/local/bin/idtools ~/bin/idtools && chmod 755 ~/bin/idtools; grep -q "\$HOME/bin" ~/.bashrc || echo "export PATH=\"\$HOME/bin:\$PATH\"" >> ~/.bashrc' || true
-    echo "[+] Terpasang di Parrot: /usr/local/bin/idtools"
+    proot-distro login parrot -- bash -lc '/usr/local/bin/idtools --pasang-shim'
+    proot-distro login parrot --user parrot -- bash -lc 'mkdir -p ~/bin && cp /usr/local/bin/idtools ~/bin/idtools && chmod 755 ~/bin/idtools' || true
+    echo "[+] Shim tool Parrot juga tersedia langsung dari Termux."
   fi
   echo
-  echo "Selesai. Coba: idtools nmap --help"
+  echo "[✓] Selesai. Jalankan: source ~/.bashrc"
+  echo "    Coba langsung: nuclei -help | nuclei -u https://target | nmap --help"
   exit 0
 fi
 
-# Linux (Parrot/Kali/Ubuntu/Debian)
-if is_root; then
+# Linux: Parrot OS / Kali Linux / Debian / Ubuntu
+if [ "$(id -u)" -eq 0 ]; then
   install_to "/usr/local/bin/idtools"
+  echo "[*] Memasang penerjemah otomatis untuk SEMUA alat & SEMUA pengguna..."
+  /usr/local/bin/idtools --pasang-shim
+  echo
+  echo "[✓] Selesai (system-wide). Jalankan: source /etc/profile.d/idtools.sh"
+  echo "    Coba langsung: nuclei -help | nuclei -u https://target | nmap --help | msfconsole"
 else
   install_to "$HOME/.local/bin/idtools"
-  if ! echo ":$PATH:" | grep -q ":$HOME/.local/bin:"; then
-    echo "[i] Tambahkan ke PATH: export PATH=\"$HOME/.local/bin:$PATH\""
-  fi
+  echo "[*] Memasang penerjemah otomatis untuk user $USER..."
+  "$HOME/.local/bin/idtools" --pasang-shim
+  echo "[i] Untuk SEMUA pengguna jalankan dengan sudo: sudo bash install.sh"
+  echo
+  echo "[✓] Selesai. Jalankan: source ~/.bashrc"
+  echo "    Coba langsung: nuclei -help | nuclei -u https://target | nmap --help"
 fi
-
-echo
-echo "Selesai. Coba: idtools nmap --help"

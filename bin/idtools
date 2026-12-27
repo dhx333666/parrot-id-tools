@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
+"""idtools - Penerjemah keluaran semua alat ke Bahasa Indonesia.
+
+Mendukung Termux, Parrot OS, Kali Linux.
+Digunakan langsung (shim) maupun eksplisit: idtools <perintah> ...
+"""
 import argparse
 import json
 import os
 import pty
 import re
 import select
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -14,10 +20,46 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
+VERSION = "2.3.0"
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 MAX_CHUNK = 3500
+
+def _detect_termux():
+    if os.environ.get("TERMUX_VERSION"):
+        return True
+    if os.path.exists("/etc/debian_version") or os.path.exists("/etc/parrot-version"):
+        return False
+    return (os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+            or os.path.exists("/data/data/com.termux/files/usr/bin/pkg"))
+
+
+IS_TERMUX = _detect_termux()
+SYSTEM_SHIM_DIR = "/usr/local/share/idtools/shims"
+USER_SHIM_DIR = os.path.expanduser("~/.local/share/idtools/shims")
+SHIM_DIR = SYSTEM_SHIM_DIR if (os.geteuid() == 0 and not IS_TERMUX) else USER_SHIM_DIR
+SHIM_MARKER = "# idtools-shim"
+
+# Perintah infrastruktur yang TIDAK dibungkus agar sistem/interpreter tidak rusak
+EXCLUDE = {
+    "idtools", "sh", "bash", "dash", "ash", "zsh", "fish", "csh", "tcsh",
+    "env", "exec", "command", "builtin", "type", "which", "whereis",
+    "true", "false", "test", "[", "[[", ":", "eval", "return", "exit",
+    "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
+    "perl", "ruby", "node", "nodejs", "php", "lua", "awk", "gawk", "mawk",
+    "sed", "grep", "egrep", "fgrep", "cut", "tr", "head", "tail", "sort", "uniq",
+    "wc", "xargs", "tee", "cat", "printf", "echo", "read", "expr",
+    "su", "sudo", "login", "proot", "proot-distro", "termux-setup-storage",
+    "chmod", "chown", "cp", "mv", "rm", "mkdir", "rmdir", "ln", "touch",
+    "cd", "pwd", "export", "unset", "set", "shift", "alias", "unalias",
+    "source", ".", "wait", "kill", "sleep", "background", "fg", "bg", "jobs",
+    "id", "whoami", "uname", "date", "hostname", "getconf", "dirname", "basename",
+    "realpath", "readlink", "stat", "file", "mktemp", "install", "ldconfig",
+    "update-alternatives", "dpkg", "debconf", "apt", "apt-get", "pkg",
+    "opencode", "pulseaudio", "pactl", "pacmd", "paplay", "pacat", "parec",
+    "amixer", "alsactl", "aplay", "speaker-test",
+}
 
 
 def load_cache():
@@ -33,7 +75,6 @@ def load_cache():
 def save_cache():
     try:
         os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
-        # keep cache bounded
         items = list(CACHE.items())[-4000:]
         with open(CACHE_PATH, "w", encoding="utf-8") as f:
             json.dump(dict(items), f, ensure_ascii=False)
@@ -49,19 +90,17 @@ def is_translatable(s: str) -> bool:
     t = s.strip()
     if not t:
         return False
-    # skip mostly symbols/numbers
-    letters = sum(ch.isalpha() for ch in t)
-    if letters < 2:
+    # jangan terjemahkan data terstruktur / kode mesin
+    if (t.startswith("{") and t.endswith("}")) or (t.startswith("[") and t.endswith("]")):
         return False
-    # skip if already mostly non-ascii (likely already Indonesian/other)
-    ascii_letters = sum(("a" <= ch.lower() <= "z") for ch in t)
-    if ascii_letters == 0:
+    if re.match(r"^<(!DOCTYPE|\?xml|[A-Za-z/])", t) and ">" in t:
         return False
-    return True
+    if t.startswith("HTTP/") or re.match(r"^[A-Z][a-z]+:\s", t) and t.startswith(("Server:", "Content-Type:", "Date:")):
+        return False
+    return bool(re.search(r"[A-Za-z]{2,}", t))
 
 
 def protect_text(s: str):
-    # protect URLs, paths, flags, numbers-heavy tokens to reduce mangling
     repl = {}
     i = 0
 
@@ -76,20 +115,30 @@ def protect_text(s: str):
         return re.sub(pattern, _r, text)
 
     out = s
+    out = sub(r"</?[A-Za-z][^>]*>", out)
+    out = sub(r"\b[A-Za-z0-9_.-]+=[^\s]+", out)
     out = sub(r"https?://\S+", out)
     out = sub(r"(?:/[A-Za-z0-9._+\-]+)+/?", out)
     out = sub(r"\b[A-Za-z0-9._+\-]+/[A-Za-z0-9._+\-/]+\b", out)
-    out = sub(r"\b--?[A-Za-z0-9][A-Za-z0-9._\-]*(?:=[^\s]+)?", out)
+    out = sub(r"(?<![\w-])--?[A-Za-z0-9][A-Za-z0-9._\-+]*(?:=[^\s]+)?", out)
     out = sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", out)
     out = sub(r"\b[A-Fa-f0-9]{8,}\b", out)
+    # nama perintah pada baris Usage/Sintaks tidak boleh diterjemahkan
+    def _usage(m):
+        nonlocal i
+        key = f"__IDT{i}__"
+        i += 1
+        repl[key] = m.group(2)
+        return m.group(1) + key
+    out = re.sub(r"(?i)(\b(?:usage|penggunaan|sintaks)\s*:\s*)([A-Za-z0-9_.\-/]+)(?=\s|\[|$)", _usage, out)
     return out, repl
 
 
 def restore_text(s: str, repl: dict) -> str:
-    out = s
-    for k, v in repl.items():
-        out = out.replace(k, v)
-    return out
+    # pulihkan dari yang terakhir dibuat agar placeholder bersarang tidak tertinggal
+    for k, v in reversed(list(repl.items())):
+        s = s.replace(k, v)
+    return s
 
 
 def translate_chunk(text: str, sl: str, tl: str, timeout: float) -> str:
@@ -97,13 +146,10 @@ def translate_chunk(text: str, sl: str, tl: str, timeout: float) -> str:
         return CACHE[text]
     q = urllib.parse.quote(text)
     url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={urllib.parse.quote(sl)}&tl={urllib.parse.quote(tl)}&dt=t&q={q}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 idtools/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 idtools/2.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    parts = []
-    for item in data[0] or []:
-        if item and isinstance(item[0], str):
-            parts.append(item[0])
+    parts = [item[0] for item in (data[0] or []) if item and isinstance(item[0], str)]
     result = "".join(parts) if parts else text
     CACHE[text] = result
     return result
@@ -112,20 +158,17 @@ def translate_chunk(text: str, sl: str, tl: str, timeout: float) -> str:
 def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
     if not is_translatable(text):
         return text
-    # preserve leading/trailing whitespace
-    m = re.match(r'^(\s*)(.*?)(\s*)$', text, re.DOTALL)
+    m = re.match(r"^(\s*)(.*?)(\s*)$", text, re.DOTALL)
     if not m:
         return text
     lead, body, tail = m.groups()
     if not is_translatable(body):
         return text
     protected, repl = protect_text(body)
-    # chunk by lines if too big
     if len(protected) <= MAX_CHUNK:
         chunks = [protected]
     else:
-        chunks = []
-        buf = ""
+        chunks, buf = [], ""
         for line in protected.splitlines(keepends=True):
             if len(buf) + len(line) > MAX_CHUNK and buf:
                 chunks.append(buf)
@@ -134,89 +177,82 @@ def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
                 buf += line
         if buf:
             chunks.append(buf)
-    out_parts = []
+    out = []
     for ch in chunks:
         try:
-            out_parts.append(translate_chunk(ch, sl, tl, timeout))
+            out.append(translate_chunk(ch, sl, tl, timeout))
         except Exception:
-            out_parts.append(ch)
-    translated = restore_text("".join(out_parts), repl)
-    return lead + translated + tail
+            out.append(ch)
+    return lead + restore_text("".join(out), repl) + tail
 
 
 class Translator:
-    def __init__(self, sl: str, tl: str, timeout: float, enabled: bool = True):
-        self.sl = sl
-        self.tl = tl
-        self.timeout = timeout
-        self.enabled = enabled
+    def __init__(self, sl, tl, timeout, enabled):
+        self.sl, self.tl, self.timeout, self.enabled = sl, tl, timeout, enabled
         self.lock = threading.Lock()
         self.pending = ""
         self.last_save = time.time()
 
-    def process(self, data: bytes, is_tty_out: bool):
-        text = data.decode("utf-8", errors="replace")
+    def process(self, data: bytes):
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         if not self.enabled:
             sys.stdout.write(text)
             sys.stdout.flush()
             return
-        # normalize CR
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
         self.pending += text
-        lines = re.split(r'(\n)', self.pending)
-        # keep last incomplete fragment in pending
-        if lines and not lines[-1].endswith('\n'):
+        lines = re.split(r"(\n)", self.pending)
+        if lines and not lines[-1].endswith("\n"):
             self.pending = lines.pop()
         else:
             self.pending = ""
         out = []
         for part in lines:
-            if part == "\n":
+            if part == "\n" or part == "":
                 out.append(part)
-                continue
-            if part == "":
                 continue
             clean = strip_ansi(part)
             try:
-                translated = translate_text(clean, self.sl, self.tl, self.timeout)
+                out.append(translate_text(clean, self.sl, self.tl, self.timeout))
             except Exception:
-                translated = clean
-            out.append(translated)
+                out.append(clean)
         if out:
             sys.stdout.write("".join(out))
             sys.stdout.flush()
-            now = time.time()
-            if now - self.last_save > 10:
+            if time.time() - self.last_save > 10:
                 with self.lock:
                     save_cache()
-                self.last_save = now
+                self.last_save = time.time()
 
     def flush(self):
         if self.pending:
             clean = strip_ansi(self.pending)
             try:
-                translated = translate_text(clean, self.sl, self.tl, self.timeout) if self.enabled else clean
+                t = translate_text(clean, self.sl, self.tl, self.timeout) if self.enabled else clean
             except Exception:
-                translated = clean
-            sys.stdout.write(translated)
+                t = clean
+            sys.stdout.write(t)
             sys.stdout.flush()
             self.pending = ""
         with self.lock:
             save_cache()
 
 
-def run_pty(cmd, sl, tl, timeout, enabled):
-    master, slave = pty.openpty()
+def child_env():
     env = os.environ.copy()
+    env["IDTOOLS_ACTIVE"] = "1"
     env.setdefault("TERM", "xterm-256color")
     env.setdefault("LANG", "C.UTF-8")
     env.setdefault("LC_ALL", "C.UTF-8")
-    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+    return env
+
+
+def run_pty(cmd, sl, tl, timeout, enabled):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
+                            env=child_env(), close_fds=True)
     os.close(slave)
     tr = Translator(sl, tl, timeout, enabled)
     stdin_fd = sys.stdin.fileno()
-    stdout_is_tty = sys.stdout.isatty()
-    # set stdin raw-ish not handled; we just pass bytes through
     try:
         while True:
             fds = [master]
@@ -233,7 +269,7 @@ def run_pty(cmd, sl, tl, timeout, enabled):
                     data = b""
                 if not data:
                     break
-                tr.process(data, stdout_is_tty)
+                tr.process(data)
             if stdin_fd in r:
                 try:
                     inp = os.read(stdin_fd, 65536)
@@ -245,7 +281,6 @@ def run_pty(cmd, sl, tl, timeout, enabled):
                     except OSError:
                         pass
             if proc.poll() is not None:
-                # drain remaining
                 while True:
                     r2, _, _ = select.select([master], [], [], 0.05)
                     if not r2:
@@ -256,7 +291,7 @@ def run_pty(cmd, sl, tl, timeout, enabled):
                         data = b""
                     if not data:
                         break
-                    tr.process(data, stdout_is_tty)
+                    tr.process(data)
                 break
     except KeyboardInterrupt:
         try:
@@ -273,18 +308,16 @@ def run_pty(cmd, sl, tl, timeout, enabled):
 
 
 def run_pipe(cmd, sl, tl, timeout, enabled):
-    env = os.environ.copy()
-    env.setdefault("LANG", "C.UTF-8")
-    env.setdefault("LC_ALL", "C.UTF-8")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=False, bufsize=0)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=child_env(), text=False, bufsize=0)
     tr = Translator(sl, tl, timeout, enabled)
-    assert proc.stdout is not None
     try:
+        assert proc.stdout is not None
         while True:
             data = proc.stdout.read(4096)
             if not data:
                 break
-            tr.process(data, False)
+            tr.process(data)
     except KeyboardInterrupt:
         try:
             proc.terminate()
@@ -295,20 +328,22 @@ def run_pipe(cmd, sl, tl, timeout, enabled):
     return proc.wait()
 
 
-
 def in_termux():
-    return bool(os.environ.get("TERMUX_VERSION") or os.path.exists("/data/data/com.termux/files/usr"))
+    return IS_TERMUX
 
 
 def in_parrot():
-    return os.path.exists("/usr/share/parrot-defaults") or os.environ.get("PARROTOS", "") != "" or os.path.exists("/etc/parrot-version")
+    return (os.path.exists("/usr/share/parrot-defaults")
+            or os.environ.get("PARROTOS", "") != ""
+            or os.path.exists("/etc/parrot-version"))
 
 
 def resolve_command(cmd, mode):
-    """mode: auto|local|parrot|termux"""
     if not cmd:
         return cmd
     if mode == "local":
+        return cmd
+    if mode == "termux":
         return cmd
     if mode == "parrot":
         if in_parrot():
@@ -316,15 +351,8 @@ def resolve_command(cmd, mode):
         if which("proot-distro"):
             return ["proot-distro", "login", "parrot", "--user", "parrot", "--"] + cmd
         return cmd
-    if mode == "termux":
-        return cmd
-    # auto
     exe = cmd[0]
     if os.path.isabs(exe) or "/" in exe:
-        if os.path.exists(exe) or in_parrot():
-            return cmd
-        if in_termux() and which("proot-distro"):
-            return ["proot-distro", "login", "parrot", "--user", "parrot", "--"] + cmd
         return cmd
     if which(exe):
         return cmd
@@ -333,36 +361,263 @@ def resolve_command(cmd, mode):
     return cmd
 
 
+SYS_PREFIXES = (
+    "dpkg-", "apt-", "update-", "parrot-", "termux-", "systemd-",
+    "debconf-", "sysv-", "initctl", "invoke-",
+)
+SYS_EXTRA = {
+    "dpkg-query", "dpkg-deb", "dpkg-split", "dpkg-statoverride", "dpkg-vendor",
+    "systemctl", "service", "update-rc.d", "ucf", "ldd", "pkg-config",
+    "man", "mandb", "locate", "updatedb", "make", "gcc", "g++", "cc", "ld", "as",
+}
+
+
+def is_excluded(name):
+    return (name in EXCLUDE or name in SYS_EXTRA
+            or name.startswith(SYS_PREFIXES) or name.startswith("."))
+
+
+def scan_binaries():
+    """Pindai SEMUA direktori executable: PATH + standar + /opt + /snap."""
+    dirs = ["/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin",
+            "/usr/games", "/usr/local/games", "/snap/bin"]
+    dirs += [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and os.path.isdir(d)]
+    try:
+        with os.scandir("/opt") as it:
+            for ent in it:
+                if ent.is_dir(follow_symlinks=True):
+                    for sub in ("bin", "sbin"):
+                        p = os.path.join(ent.path, sub)
+                        if os.path.isdir(p):
+                            dirs.append(p)
+    except OSError:
+        pass
+    # hindari direktori shim sendiri
+    dirs = [d for d in dict.fromkeys(dirs)
+            if d not in (SHIM_DIR, USER_SHIM_DIR, SYSTEM_SHIM_DIR)]
+    self_path = os.path.realpath(__file__)
+    found = {}
+    for d in dirs:
+        try:
+            with os.scandir(d) as it:
+                for ent in it:
+                    name = ent.name
+                    if is_excluded(name):
+                        continue
+                    if not ent.is_file(follow_symlinks=True):
+                        continue
+                    if not os.access(ent.path, os.X_OK):
+                        continue
+                    real = os.path.realpath(ent.path)
+                    if (os.path.isfile(real) and real != self_path
+                            and not real.startswith((SHIM_DIR, USER_SHIM_DIR, SYSTEM_SHIM_DIR))):
+                        found.setdefault(name, real)
+        except OSError:
+            continue
+    return found
+
+
+def parse_alias_flags(lines):
+    """Ambil flag tambahan dari alias pengguna, mis. alias nuclei='nuclei -duc'."""
+    flags = {}
+    pat = re.compile(r"^\s*alias\s+([A-Za-z0-9_.\-]+)=['\"](.+?)['\"]\s*$")
+    for line in lines:
+        m = pat.match(line)
+        if not m:
+            continue
+        name, val = m.group(1), m.group(2)
+        try:
+            parts = shlex.split(val)
+        except ValueError:
+            continue
+        if len(parts) > 1 and os.path.basename(parts[0]) == name:
+            extras = [p for p in parts[1:] if p.startswith("-") and not any(c in p for c in ";|&$()`")]
+            if extras:
+                flags[name] = extras
+    return flags
+
+
+def install_shims(mode="auto"):
+    idtools_path = os.path.realpath(__file__)
+    bins = scan_binaries()
+    alias_rcs = [os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.bash_aliases")]
+    parrot_names, parrot_aliases = [], {}
+    if in_termux() and which("proot-distro"):
+        try:
+            out = subprocess.check_output(
+                ["proot-distro", "login", "parrot", "--user", "parrot", "--",
+                 "bash", "-lc", "find /usr/bin /bin /usr/local/bin /usr/games -maxdepth 1 -type f -perm -111 2>/dev/null | xargs -r -n1 basename"],
+                text=True, stderr=subprocess.DEVNULL, timeout=60)
+            parrot_names = sorted(set(x.strip() for x in out.splitlines()
+                                      if x.strip() and not is_excluded(x.strip())))
+            p_rc = subprocess.check_output(
+                ["proot-distro", "login", "parrot", "--user", "parrot", "--",
+                 "cat", "/home/parrot/.bashrc"],
+                text=True, stderr=subprocess.DEVNULL, timeout=30)
+            parrot_aliases = parse_alias_flags(p_rc.splitlines())
+        except Exception:
+            pass
+    alias_flags = parse_alias_flags(
+        sum([open(p, encoding="utf-8", errors="ignore").read().splitlines()
+             for p in alias_rcs if os.path.exists(p)], [])
+    )
+    for k, v in parrot_aliases.items():
+        alias_flags.setdefault(k, v)
+    # bersihkan shim lama yang sudah tidak ada (hindari ghost setelah apt remove)
+    if os.path.isdir(SHIM_DIR):
+        for old in os.listdir(SHIM_DIR):
+            op = os.path.join(SHIM_DIR, old)
+            try:
+                if os.path.isfile(op) and SHIM_MARKER in open(op, encoding="utf-8", errors="ignore").read():
+                    os.remove(op)
+            except OSError:
+                pass
+    os.makedirs(SHIM_DIR, exist_ok=True)
+    created = 0
+    for name, real in bins.items():
+        target = os.path.join(SHIM_DIR, name)
+        if mode == "termux" and not in_termux():
+            continue
+        extra = " ".join(shlex.quote(x) for x in alias_flags.get(name, []))
+        pre = (extra + " ") if extra else ""
+        body = (f"#!/bin/sh\n{SHIM_MARKER}\n"
+                f'if [ -n "${{IDTOOLS_ACTIVE:-}}" ]; then exec "{real}" {pre}"$@"; fi\n'
+                f'exec "{idtools_path}" --mode local -- "{real}" {pre}"$@"\n')
+        try:
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(body)
+            os.chmod(target, 0o755)
+            created += 1
+        except OSError:
+            pass
+    if in_termux():
+        for name in parrot_names:
+            if name in bins:
+                continue
+            target = os.path.join(SHIM_DIR, name)
+            extra = " ".join(shlex.quote(x) for x in alias_flags.get(name, []))
+            pre = (extra + " ") if extra else ""
+            body = (f"#!/bin/sh\n{SHIM_MARKER}\n"
+                    f'if [ -n "${{IDTOOLS_ACTIVE:-}}" ]; then exec proot-distro login parrot --user parrot -- "{name}" {pre}"$@"; fi\n'
+                    f'exec "{idtools_path}" --mode auto -- "{name}" {pre}"$@"\n')
+            try:
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(body)
+                os.chmod(target, 0o755)
+                created += 1
+            except OSError:
+                pass
+    line = f'export PATH="{SHIM_DIR}:$PATH"'
+    if SHIM_DIR == SYSTEM_SHIM_DIR:
+        # system-wide: berlaku untuk SEMUA pengguna di Parrot / Kali
+        for rc in ("/etc/profile.d/idtools.sh", "/etc/bash.bashrc"):
+            try:
+                txt = open(rc, "r", encoding="utf-8").read() if os.path.exists(rc) else ""
+                if SHIM_DIR not in txt:
+                    with open(rc, "a", encoding="utf-8") as f:
+                        f.write("\n# idtools: terjemah otomatis semua perintah (semua pengguna)\n" + line + "\n")
+            except OSError:
+                pass
+        print(f"[+] Terpasang {created} penerjemah otomatis (SEMUA PENGGUNA) di {SHIM_DIR}")
+        print("[+] Aktif lewat /etc/profile.d/idtools.sh & /etc/bash.bashrc")
+    else:
+        for rc in (os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.profile")):
+            try:
+                txt = open(rc, "r", encoding="utf-8").read() if os.path.exists(rc) else ""
+                if SHIM_DIR not in txt:
+                    with open(rc, "w", encoding="utf-8") as f:
+                        f.write("# idtools: terjemah otomatis semua perintah\n" + line + "\n" + txt)
+            except OSError:
+                pass
+        try:
+            with open("/etc/profile.d/idtools.sh", "w", encoding="utf-8") as f:
+                f.write("# idtools: terjemah otomatis semua perintah\n" + line + "\n")
+        except OSError:
+            pass
+        print(f"[+] Terpasang {created} penerjemah otomatis di {SHIM_DIR}")
+        print("[+] PATH ditambahkan di ~/.bashrc (jalankan: source ~/.bashrc)")
+    print("[+] Coba langsung: nuclei -help  |  nuclei -u https://target  |  nmap --help  |  msfconsole")
+
+
+def remove_shims():
+    removed = 0
+    if os.path.isdir(SHIM_DIR):
+        for name in os.listdir(SHIM_DIR):
+            p = os.path.join(SHIM_DIR, name)
+            try:
+                if os.path.isfile(p) and SHIM_MARKER in open(p, encoding="utf-8", errors="ignore").read():
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+    rcs = [os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.profile")]
+    if os.geteuid() == 0:
+        rcs += ["/etc/profile.d/idtools.sh", "/etc/bash.bashrc"]
+    for rc in rcs:
+        try:
+            if not os.path.exists(rc):
+                continue
+            lines = [l for l in open(rc, encoding="utf-8").read().splitlines(True)
+                     if SHIM_DIR not in l and "idtools: terjemah otomatis" not in l]
+            with open(rc, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+        except OSError:
+            pass
+    print(f"[-] Dihapus {removed} penerjemah otomatis.")
+
+
+def self_test():
+    print("[*] Menguji penerjemah...")
+    load_cache()
+    hasil = translate_text("Connected to msf. Connection type: postgresql.", "en", "id", 8)
+    print(f"[+] Hasil: {hasil}")
+    print(f"[+] Shim: {SHIM_DIR}")
+    print(f"[+] Jumlah shim: {len(os.listdir(SHIM_DIR)) if os.path.isdir(SHIM_DIR) else 0}")
+    save_cache()
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="idtools",
-        description="Jalankan alat apa pun dan terjemahkan keluarannya ke Bahasa Indonesia (mendukung Termux, Parrot OS, Kali Linux).",
+        description="Penerjemah otomatis keluaran SELURUH alat ke Bahasa Indonesia (Termux, Parrot OS, Kali Linux).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""
 Contoh:
-  idtools nmap --help
-  idtools sqlmap -h
-  idtools msfconsole
-  idtools -- msfconsole -q -x "db_status; exit -y"
-  idtools --mode parrot -- nuclei -h
-  idtools --no-translate nmap -h
-  idtools --shell   (shell interaktif dengan terjemahan output)
+  idtools --pasang-shim       Pasang penerjemah otomatis (ketik langsung nuclei -help)
+  idtools --hapus-shim        Hapus penerjemah otomatis
+  idtools --cektest           Uji penerjemah
+  idtools nmap --help         Jalankan + terjemahkan satu perintah
 
-Catatan:
-- Mode auto (default): jika perintah tidak ada di Termux, otomatis dijalankan di dalam Parrot OS.
-- Output/hasil alat diterjemahkan baris demi baris ke Bahasa Indonesia (butuh internet).
-- Untuk alat interaktif (msfconsole, sqlmap shell, dll) tetap bisa dipakai; output tampil terjemahan.
+Setelah --pasang-shim, cukup ketik langsung:
+  nuclei -help                -> bantuan Bahasa Indonesia
+  nuclei -u https://target    -> hasil scan Bahasa Indonesia
+  msfconsole                  -> output Bahasa Indonesia
+  nmap -sV 127.0.0.1          -> hasil Bahasa Indonesia
 """))
+    ap.add_argument("--pasang-shim", "--install-shims", action="store_true", help="Pasang penerjemah otomatis untuk semua alat")
+    ap.add_argument("--hapus-shim", "--remove-shims", action="store_true", help="Hapus penerjemah otomatis")
+    ap.add_argument("--cektest", action="store_true", help="Uji penerjemah")
     ap.add_argument("--from", dest="sl", default="en", help="Bahasa sumber (default: en)")
     ap.add_argument("--to", dest="tl", default="id", help="Bahasa target (default: id)")
-    ap.add_argument("--timeout", type=float, default=8.0, help="Timeout jaringan per permintaan detik (default: 8)")
-    ap.add_argument("--no-translate", action="store_true", help="Jangan terjemahkan, hanya jalankan perintah")
-    ap.add_argument("--pipe", action="store_true", help="Paksa mode pipe (non-interaktif), bukan PTY")
-    ap.add_argument("--shell", action="store_true", help="Buka shell interaktif yang diterjemahkan")
-    ap.add_argument("--mode", choices=["auto", "local", "parrot", "termux"], default="auto", help="auto=deteksi otomatis (default), parrot=paksa jalan di Parrot, local/termux=jalankan lokal")
-    ap.add_argument("--version", action="version", version="idtools 1.1.0")
-    ap.add_argument("command", nargs=argparse.REMAINDER, help="Perintah yang akan dijalankan. Gunakan -- sebelum perintah jika perlu.")
+    ap.add_argument("--timeout", type=float, default=10.0, help="Timeout jaringan (default: 10 detik)")
+    ap.add_argument("--no-translate", action="store_true", help="Jalankan tanpa terjemahan")
+    ap.add_argument("--pipe", action="store_true", help="Paksa mode pipe")
+    ap.add_argument("--shell", action="store_true", help="Shell interaktif yang diterjemahkan")
+    ap.add_argument("--mode", choices=["auto", "local", "parrot", "termux"], default="auto",
+                    help="auto=deteksi otomatis (default), parrot=paksa Parrot, local/termux=lokal")
+    ap.add_argument("--version", action="version", version=f"idtools {VERSION}")
+    ap.add_argument("command", nargs=argparse.REMAINDER, help="Perintah yang dijalankan")
     args = ap.parse_args()
+
+    if args.pasang_shim:
+        install_shims(args.mode)
+        return 0
+    if args.hapus_shim:
+        remove_shims()
+        return 0
+    if args.cektest:
+        self_test()
+        return 0
 
     load_cache()
     cmd = args.command or []
@@ -381,10 +636,8 @@ Catatan:
     if sys.stdin.isatty() and sys.stdout.isatty() and not args.pipe:
         use_pipe = False
     try:
-        if use_pipe:
-            rc = run_pipe(real_cmd, args.sl, args.tl, args.timeout, enabled)
-        else:
-            rc = run_pty(real_cmd, args.sl, args.tl, args.timeout, enabled)
+        rc = run_pipe(real_cmd, args.sl, args.tl, args.timeout, enabled) if use_pipe \
+            else run_pty(real_cmd, args.sl, args.tl, args.timeout, enabled)
     finally:
         save_cache()
     return rc

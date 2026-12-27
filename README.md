@@ -1,73 +1,84 @@
-# idtools — Penerjemah Semua Alat ke Bahasa Indonesia
+# idtools — Penerjemah Otomatis SEMUA Alat ke Bahasa Indonesia
 
-`idtools` adalah alat pembungkus (wrapper) untuk menjalankan **alat/perintah apa pun** lalu menerjemahkan **keluaran/hasilnya ke Bahasa Indonesia** secara langsung (baris demi baris), termasuk bantuan (`--help`) dan hasil pemindaian/eksekusi.
+`idtools` memasang **penerjemah otomatis (shim) untuk setiap executable yang ditemukan di `PATH`** sehingga **semua tools** di **Parrot OS**, **Kali Linux**, dan **Termux** langsung menampilkan bantuan, log, dan **hasil/hasil scan dalam Bahasa Indonesia** tanpa perlu mengetik awalan apa pun.
 
-Dibuat untuk:
-- **Termux (Android)** ✅ (utama)
-- **Parrot OS** ✅ (utama, termasuk lewat `proot-distro`)
-- **Kali Linux** ✅
-
-## Fitur
-- Menerjemahkan **output/hasil semua tools** ke Bahasa Indonesia (stdout & stderr).
-- Bisa dipakai untuk alat interaktif seperti `msfconsole`.
-- Mode **auto**: saat dijalankan di Termux, jika perintah tidak ada di Termux maka otomatis dijalankan di dalam **Parrot OS**.
-- Mendukung mode `parrot` / `local` / `termux`.
-- Cache terjemahan lokal agar lebih cepat dan hemat permintaan.
-
-## Contoh pakai
+Contoh setelah terpasang:
 ```bash
-# Terjemahkan bantuan alat
-idtools nmap --help
-idtools sqlmap -h
-idtools nuclei -h
-
-# Jalankan alat dan terjemahkan hasilnya
-idtools nmap -sV 127.0.0.1
-idtools nuclei -u https://example.com
-
-# Metasploit (termasuk hasil/output)
-idtools msfconsole -q -x "db_status; version; exit -y"
-idtools msfconsole
-
-# Paksa jalankan di dalam Parrot (dari Termux)
-idtools --mode parrot -- apt update
-
-# Shell interaktif dengan output diterjemahkan
-idtools --shell
-
-# Tanpa terjemahan (jalankan biasa)
-idtools --no-translate nmap --help
+nuclei -help                 # bantuan Bahasa Indonesia
+nuclei -u https://target     # hasil scan Bahasa Indonesia
+nmap --help                  # bantuan Bahasa Indonesia
+nmap -sV 127.0.0.1           # hasil pemindaian Bahasa Indonesia
+sqlmap -h                    # bantuan Bahasa Indonesia
+msfconsole                   # output & db_status Bahasa Indonesia
+msfvenom --help              # bantuan Bahasa Indonesia
+hydra -h | hashcat -h | john -h | nikto -h | ffuf -h ...  # semua Bahasa Indonesia
 ```
+
+## Dukungan platform
+| Platform | Cara pasang | Cakupan |
+|---|---|---|
+| **Parrot OS** | `sudo bash install.sh` | **Semua executable** di `/usr/bin`, `/bin`, `/usr/local/bin`, `/usr/sbin`, `/sbin`, `/usr/games`, `/opt/*/bin`, `/snap/bin`, semua dir di `$PATH` — berlaku untuk **semua user** |
+| **Kali Linux** | `sudo bash install.sh` | Sama seperti Parrot (semua user) |
+| **Termux (Android)** | `bash install.sh` | Semua executable Termux + **semua tool Parrot** (otomatis dijalankan di dalam `parrot` lewat `proot-distro`) |
+
+> Tidak dibatasi 10/20/30 tool: installer memindai seluruh direktori executable secara dinamis saat dipasang. Di Parrot Anda bisa mengecek jumlahnya dengan `ls ~/.local/share/idtools/shims | wc -l` atau `ls /usr/local/share/idtools/shims | wc -l` (bisa >3000 tool).
+
+## Cara kerja
+1. Installer membuat satu shim per executable di direktori shim, lalu menempatkannya **paling depan di `PATH`**.
+2. Saat Anda mengetik `nuclei -u ...`, shim menjalankan `idtools` yang menangkap stdout & stderr (PTY untuk alat interaktif seperti `msfconsole`, pipe untuk non-interaktif).
+3. Teks diterjemahkan baris demi baris ke Bahasa Indonesia via Google Translate endpoint, dengan **perlindungan** untuk:
+   - kode warna/ANSI, URL, path, flag (`-u`, `--help`), alamat IP, hex, `key=value`, tag HTML/XML, JSON;
+   - **alias yang Anda pasang sendiri** (mis. `alias nuclei='nuclei -duc'` ikut diteruskan ke shim).
+4. Variabel `IDTOOLS_ACTIVE=1` mencegah terjemahan berulang saat sebuah tool memanggil tool lain.
+5. Hasil terjemahan di-cache di `~/.cache/idtools/translate-cache.json` agar makin cepat.
 
 ## Instalasi
 
-### Termux
+### Parrot OS / Kali Linux (semua user)
 ```bash
-pkg update
-pkg install -y python git
-git clone https://github.com/<USERNAME>/parrot-id-tools.git
-cd parrot-id-tools
-bash install.sh
-```
-
-### Parrot OS / Kali Linux
-```bash
-sudo apt update
-sudo apt install -y python3 git
+sudo apt update && sudo apt install -y python3 git
 git clone https://github.com/<USERNAME>/parrot-id-tools.git
 cd parrot-id-tools
 sudo bash install.sh
+source /etc/profile.d/idtools.sh   # atau buka terminal baru
+```
+Shim system-wide dipasang di `/usr/local/share/idtools/shims` dan diaktifkan untuk **semua pengguna** lewat `/etc/profile.d/idtools.sh` + `/etc/bash.bashrc`.
+
+### Termux (Android)
+```bash
+pkg update && pkg install -y python git
+git clone https://github.com/<USERNAME>/parrot-id-tools.git
+cd parrot-id-tools
+bash install.sh
+source ~/.bashrc
+```
+Jika `proot-distro` berisi container `parrot`, installer **juga memasang shim di dalam Parrot** dan membuat shim tool Parrot di Termux (ketik `nuclei` di Termux → otomatis jalan di Parrot + Bahasa Indonesia).
+
+### Hapus / pasang ulang
+```bash
+idtools --hapus-shim      # hapus semua shim
+idtools --pasang-shim     # pasang ulang (misal setelah apt install tool baru)
+idtools --cektest         # uji cepat penerjemah
 ```
 
-## Cara kerja
-- `idtools` menjalankan perintah target (PTY untuk mode interaktif, pipe untuk non-interaktif).
-- Teks keluaran dibersihkan dari kode ANSI lalu diterjemahkan ke Bahasa Indonesia lewat endpoint Google Translate (`client=gtx`).
-- Token sensitif seperti URL, path, opsi (`--flag`), IP, dan hex dipertahankan agar hasil tetap bisa dipakai.
+## Perintah idtools
+```bash
+idtools --pasang-shim        # pasang shim untuk semua alat
+idtools --hapus-shim         # hapus shim
+idtools --cektest            # uji penerjemah
+idtools nmap --help          # jalankan satu perintah + terjemahkan
+idtools --no-translate nmap --help   # jalankan tanpa terjemahan
+idtools --mode parrot -- apt update  # paksa jalankan di Parrot (dari Termux)
+```
 
-## Catatan
-- Butuh **koneksi internet** untuk menerjemahkan.
-- Nama perintah/flag tetap asli (agar tetap bisa dijalankan), yang diterjemahkan adalah **penjelasan/hasil/output**.
-- Untuk hasil yang sangat panjang, terjemahan dilakukan bertahap per baris/chunk.
+## Catatan penting
+- **Butuh internet** untuk terjemahan penuh; bila offline, output tetap tampil apa adanya (tidak error).
+- Nama perintah & flag tetap asli agar semua skrip/tool tetap bekerja; yang diterjemahkan adalah **teks bantuan, log, dan hasil**.
+- Data mesin (JSON mentah, hex, tag HTML, URL, IP) sengaja dilindungi agar tidak rusak.
+- Shim infrastruktur inti (`bash`, `sh`, `python3`, `sudo`, `proot`, `apt`, `pactl`, dll.) tidak dibungkus agar sistem tetap stabil — **semua tool pengguna/keamanan dibungkus**.
+
+## Publikasi ke GitHub (untuk dipakai banyak orang)
+Lihat **[PANDUAN_GITHUB.md](PANDUAN_GITHUB.md)**.
 
 ## Lisensi
 MIT
