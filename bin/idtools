@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
