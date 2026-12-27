@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
-VERSION = "2.3.0"
+VERSION = "2.5.0"
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -97,6 +97,9 @@ def is_translatable(s: str) -> bool:
         return False
     if t.startswith("HTTP/") or re.match(r"^[A-Z][a-z]+:\s", t) and t.startswith(("Server:", "Content-Type:", "Date:")):
         return False
+    # baris tanpa spasi biasanya nama file/flag/identifier, bukan kalimat
+    if not re.search(r"\s", t):
+        return False
     return bool(re.search(r"[A-Za-z]{2,}", t))
 
 
@@ -146,13 +149,26 @@ def translate_chunk(text: str, sl: str, tl: str, timeout: float) -> str:
         return CACHE[text]
     q = urllib.parse.quote(text)
     url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={urllib.parse.quote(sl)}&tl={urllib.parse.quote(tl)}&dt=t&q={q}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 idtools/2.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    parts = [item[0] for item in (data[0] or []) if item and isinstance(item[0], str)]
-    result = "".join(parts) if parts else text
-    CACHE[text] = result
-    return result
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 idtools/2.4"})
+    import urllib.error
+    last = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            parts = [item[0] for item in (data[0] or []) if item and isinstance(item[0], str)]
+            result = "".join(parts) if parts else text
+            CACHE[text] = result
+            return result
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise  # rate limit: jangan mengulang, pakai cache/kamus darurat
+            last = e
+        except Exception as e:
+            last = e
+        if attempt == 0:
+            time.sleep(0.3)
+    raise last
 
 
 def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
@@ -186,12 +202,151 @@ def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
     return lead + restore_text("".join(out), repl) + tail
 
 
+# Kamus darurat saat layanan terjemahan sibuk (429) atau offline
+GLOSSARY = {
+    "usage": "penggunaan", "options": "opsi", "flags": "bendera", "examples": "contoh",
+    "example": "contoh", "description": "deskripsi", "author": "penulis", "version": "versi",
+    "name": "nama", "default": "bawaan", "required": "wajib", "optional": "opsional",
+    "target": "target", "targets": "target", "host": "host", "hosts": "host",
+    "port": "porta", "ports": "porta", "scan": "pindai", "scanner": "pemindai",
+    "scanning": "memindai", "started": "dimulai", "start": "mulai", "stop": "hentikan",
+    "complete": "selesai", "completed": "selesai", "finished": "selesai",
+    "open": "terbuka", "closed": "tertutup", "filtered": "terfilter",
+    "unfiltered": "tidak terfilter", "detected": "terdeteksi", "found": "ditemukan",
+    "warning": "peringatan", "error": "kesalahan", "failed": "gagal", "success": "berhasil",
+    "connected": "terhubung", "connection": "koneksi", "type": "jenis",
+    "enable": "aktifkan", "disable": "nonaktifkan", "enabled": "aktif", "disabled": "nonaktif",
+    "allow": "izinkan", "deny": "tolak", "select": "pilih", "selected": "dipilih",
+    "input": "masukan", "output": "keluaran", "file": "berkas", "files": "berkas",
+    "directory": "direktori", "path": "jalur", "list": "daftar", "show": "tampilkan",
+    "hide": "sembunyikan", "help": "bantuan", "verbose": "rinci", "quiet": "tenang",
+    "silent": "senyap", "timeout": "batas waktu", "attempts": "percobaan",
+    "threads": "utas", "speed": "kecepatan", "seconds": "detik", "second": "detik",
+    "milliseconds": "milidetik", "latency": "latensi", "time": "waktu",
+    "host is up": "host aktif", "report": "laporan", "summary": "ringkasan",
+    "results": "hasil", "result": "hasil", "matches": "kecocokan", "match": "kecocokan",
+    "vulnerability": "kerentanan", "vulnerabilities": "kerentanan", "severity": "tingkat keparahan",
+    "information": "informasi", "info": "info", "critical": "kritis", "high": "tinggi",
+    "medium": "sedang", "low": "rendah", "service": "layanan", "services": "layanan",
+    "state": "status", "reason": "alasan", "version": "versi", "install": "pasang",
+    "installed": "terpasang", "update": "perbarui", "updates": "pembaruan",
+    "check": "periksa", "checking": "memeriksa", "loading": "memuat", "loaded": "dimuat",
+    "sending": "mengirim", "receiving": "menerima", "request": "permintaan",
+    "response": "tanggapan", "header": "header", "headers": "header", "body": "isi",
+    "cookie": "cookie", "cookies": "cookie", "method": "metode", "url": "url",
+    "user": "pengguna", "password": "kata sandi", "login": "masuk", "logout": "keluar",
+    "true": "benar", "false": "salah", "yes": "ya", "no": "tidak", "none": "tidak ada",
+    "all": "semua", "and": "dan", "or": "atau", "not": "tidak", "for": "untuk",
+    "from": "dari", "with": "dengan", "without": "tanpa", "to": "ke", "by": "oleh",
+    "on": "pada", "in": "di", "at": "pada", "of": "dari", "is": "adalah",
+    "tool": "alat", "tools": "alat", "module": "modul", "modules": "modul",
+    "payload": "muatan", "payloads": "muatan", "session": "sesi", "sessions": "sesi",
+    "database": "basis data", "framework": "kerangka", "console": "konsol",
+    "additional": "tambahan", "advanced": "lanjutan", "basic": "dasar", "common": "umum",
+    "custom": "khusus", "general": "umum", "network": "jaringan", "local": "lokal",
+    "remote": "jarak jauh", "current": "saat ini", "new": "baru", "old": "lama",
+    "maximum": "maksimum", "minimum": "minimum", "number": "jumlah", "count": "jumlah",
+    "size": "ukuran", "format": "format", "type": "jenis", "key": "kunci", "value": "nilai",
+    "remove": "hapus", "checks": "pemeriksaan", "check": "periksa", "templates": "templat",
+    "template": "templat", "added": "ditambahkan", "latest": "terbaru", "release": "rilis",
+    "connections": "koneksi", "total": "total", "reused": "digunakan kembali",
+    "completed": "selesai", "separated": "dipisahkan", "colon": "titik dua",
+    "multiple": "beberapa", "are": "adalah", "accepted": "diterima", "method": "metode",
+    "use": "gunakan", "used": "digunakan", "copy": "salin", "functionality": "fungsionalitas",
+    "cert": "sertifikat", "certificate": "sertifikat", "authentication": "autentikasi",
+    "needs": "perlu", "defined": "ditentukan", "well": "juga", "as": "sebagai",
+    "work": "bekerja", "command": "perintah", "commands": "perintah",
+    "you": "Anda", "love": "suka", "faster": "lebih cepat",
+}
+_GLOSSARY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(" + "|".join(
+    re.escape(k) for k in sorted(GLOSSARY, key=len, reverse=True)) + r")(?![A-Za-z0-9_])")
+
+
+def offline_fallback(text: str) -> str:
+    def _r(m):
+        w = m.group(0)
+        rep = GLOSSARY.get(w.lower(), w)
+        if w.isupper():
+            return rep.upper()
+        if w[:1].isupper():
+            return rep[:1].upper() + rep[1:]
+        return rep
+    return _GLOSSARY_RE.sub(_r, text)
+
+
+def translate_batch(lines, sl, tl, timeout):
+    """Terjemahkan sekumpulan baris dalam SATU permintaan; cache per baris dipakai ulang."""
+    tasks = []  # (index, protected, repl)
+    out = [None] * len(lines)
+    for idx, ln in enumerate(lines):
+        if not is_translatable(ln):
+            out[idx] = ln
+            continue
+        p, r = protect_text(ln)
+        if p in CACHE:
+            out[idx] = restore_text(CACHE[p], r)
+        else:
+            tasks.append((idx, p, r))
+    pos = 0
+    while pos < len(tasks):
+        group, size = [], 0
+        while pos + len(group) < len(tasks):
+            _, p, _ = tasks[pos + len(group)]
+            if size + len(p) + 1 > MAX_CHUNK:
+                break
+            group.append(tasks[pos + len(group)])
+            size += len(p) + 1
+        repl, protected = {}, []
+        for gidx, (_, p, r) in enumerate(group):
+            rename = lambda s: re.sub(r"__IDT(\d+)__",
+                                      lambda m: f"__IDTB{gidx}_{m.group(1)}__", s)
+            protected.append(rename(p))
+            for k, v in r.items():
+                repl[rename(k)] = rename(v)
+        joined = "\n".join(protected)
+        tr = translate_chunk(joined, sl, tl, timeout)
+        parts = tr.split("\n")
+        if len(parts) != len(group):
+            for gidx, (orig_idx, p, r) in enumerate(group):
+                out[orig_idx] = translate_text(lines[orig_idx], sl, tl, timeout)
+        else:
+            for gidx, (orig_idx, p, r) in enumerate(group):
+                back = re.sub(rf"__IDTB{gidx}_(\d+)__", r"__IDT\1__", parts[gidx])
+                CACHE[p] = back
+                out[orig_idx] = restore_text(parts[gidx], repl)
+        pos += len(group)
+    return out
+
+
 class Translator:
     def __init__(self, sl, tl, timeout, enabled):
-        self.sl, self.tl, self.timeout, self.enabled = sl, tl, timeout, enabled
+        self.sl, self.tl, self.timeout = sl, tl, timeout
+        self.enabled = enabled          # False bila --no-translate
+        self.network_ok = enabled       # False bila offline/429
         self.lock = threading.Lock()
         self.pending = ""
         self.last_save = time.time()
+        self.errors = 0
+
+    def _local(self, lines):
+        if self.sl == "en" and self.tl == "id":
+            return [offline_fallback(x) if is_translatable(x) else x for x in lines]
+        return lines
+
+    def _translate(self, lines):
+        if not self.enabled:
+            return lines
+        if not self.network_ok:
+            return self._local(lines)
+        try:
+            res = translate_batch(lines, self.sl, self.tl, self.timeout)
+            self.errors = 0
+            return res
+        except Exception:
+            self.errors += 1
+            if self.errors >= 2:
+                self.network_ok = False  # offline/429: hanya cache + kamus darurat
+            return self._local(lines)
 
     def process(self, data: bytes):
         text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
@@ -206,15 +361,18 @@ class Translator:
         else:
             self.pending = ""
         out = []
+        run = []
+        def flush_run():
+            if run:
+                out.extend(self._translate([strip_ansi(x) for x in run]))
+                run.clear()
         for part in lines:
             if part == "\n" or part == "":
+                flush_run()
                 out.append(part)
-                continue
-            clean = strip_ansi(part)
-            try:
-                out.append(translate_text(clean, self.sl, self.tl, self.timeout))
-            except Exception:
-                out.append(clean)
+            else:
+                run.append(part)
+        flush_run()
         if out:
             sys.stdout.write("".join(out))
             sys.stdout.flush()
@@ -226,10 +384,7 @@ class Translator:
     def flush(self):
         if self.pending:
             clean = strip_ansi(self.pending)
-            try:
-                t = translate_text(clean, self.sl, self.tl, self.timeout) if self.enabled else clean
-            except Exception:
-                t = clean
+            t = self._translate([clean])[0]
             sys.stdout.write(t)
             sys.stdout.flush()
             self.pending = ""
@@ -440,7 +595,10 @@ def parse_alias_flags(lines):
 def install_shims(mode="auto"):
     idtools_path = os.path.realpath(__file__)
     bins = scan_binaries()
+    import glob
     alias_rcs = [os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.bash_aliases")]
+    if SHIM_DIR == SYSTEM_SHIM_DIR:
+        alias_rcs += glob.glob("/home/*/.bashrc") + ["/etc/bash.bashrc"]
     parrot_names, parrot_aliases = [], {}
     if in_termux() and which("proot-distro"):
         try:
@@ -599,7 +757,7 @@ Setelah --pasang-shim, cukup ketik langsung:
     ap.add_argument("--cektest", action="store_true", help="Uji penerjemah")
     ap.add_argument("--from", dest="sl", default="en", help="Bahasa sumber (default: en)")
     ap.add_argument("--to", dest="tl", default="id", help="Bahasa target (default: id)")
-    ap.add_argument("--timeout", type=float, default=10.0, help="Timeout jaringan (default: 10 detik)")
+    ap.add_argument("--timeout", type=float, default=5.0, help="Timeout jaringan (default: 5 detik)")
     ap.add_argument("--no-translate", action="store_true", help="Jalankan tanpa terjemahan")
     ap.add_argument("--pipe", action="store_true", help="Paksa mode pipe")
     ap.add_argument("--shell", action="store_true", help="Shell interaktif yang diterjemahkan")

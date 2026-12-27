@@ -21,12 +21,13 @@ hydra -h | hashcat -h | john -h | nikto -h | ffuf -h ...  # semua Bahasa Indones
 | **Kali Linux** | `sudo bash install.sh` | Sama seperti Parrot (semua user) |
 | **Termux (Android)** | `bash install.sh` | Semua executable Termux + **semua tool Parrot** (otomatis dijalankan di dalam `parrot` lewat `proot-distro`) |
 
-> Tidak dibatasi 10/20/30 tool: installer memindai seluruh direktori executable secara dinamis saat dipasang. Di Parrot Anda bisa mengecek jumlahnya dengan `ls ~/.local/share/idtools/shims | wc -l` atau `ls /usr/local/share/idtools/shims | wc -l` (bisa >3000 tool).
+> Tidak dibatasi 10/20/30 tool: installer memindai seluruh direktori executable secara dinamis saat dipasang. Di Parrot/Kali system-wide ada **~3200+ shim** di `/usr/local/share/idtools/shims` (cek: `ls /usr/local/share/idtools/shims | wc -l`), di Termux ~2300 shim (Termux + tool Parrot).
+> Pemasangan ulang (`idtools --pasang-shim`) otomatis menambah tool baru yang baru di-install dan menghapus shim tool yang sudah dihapus.
 
 ## Cara kerja
 1. Installer membuat satu shim per executable di direktori shim, lalu menempatkannya **paling depan di `PATH`**.
 2. Saat Anda mengetik `nuclei -u ...`, shim menjalankan `idtools` yang menangkap stdout & stderr (PTY untuk alat interaktif seperti `msfconsole`, pipe untuk non-interaktif).
-3. Teks diterjemahkan baris demi baris ke Bahasa Indonesia via Google Translate endpoint, dengan **perlindungan** untuk:
+3. Teks diterjemahkan **per-batch dalam satu permintaan** ke Bahasa Indonesia via Google Translate endpoint (cache permanen per baris agar makin cepat), dengan **perlindungan** untuk:
    - kode warna/ANSI, URL, path, flag (`-u`, `--help`), alamat IP, hex, `key=value`, tag HTML/XML, JSON;
    - **alias yang Anda pasang sendiri** (mis. `alias nuclei='nuclei -duc'` ikut diteruskan ke shim).
 4. Variabel `IDTOOLS_ACTIVE=1` mencegah terjemahan berulang saat sebuah tool memanggil tool lain.
@@ -72,7 +73,7 @@ idtools --mode parrot -- apt update  # paksa jalankan di Parrot (dari Termux)
 ```
 
 ## Catatan penting
-- **Butuh internet** untuk terjemahan penuh; bila offline, output tetap tampil apa adanya (tidak error).
+- **Butuh internet** untuk terjemahan penuh; bila offline atau layanan terjemahan sedang membatasi (`HTTP 429`), cache + kamus darurat tetap menampilkan terjemahan sebagian besar istilah umum tanpa error dan tanpa memperlambat perintah.
 - Nama perintah & flag tetap asli agar semua skrip/tool tetap bekerja; yang diterjemahkan adalah **teks bantuan, log, dan hasil**.
 - Data mesin (JSON mentah, hex, tag HTML, URL, IP) sengaja dilindungi agar tidak rusak.
 - Shim infrastruktur inti (`bash`, `sh`, `python3`, `sudo`, `proot`, `apt`, `pactl`, dll.) tidak dibungkus agar sistem tetap stabil — **semua tool pengguna/keamanan dibungkus**.
