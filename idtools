@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+# convenience copy: users can run ./idtools directly
+from pathlib import Path
+import runpy, sys
+p = Path(__file__).resolve().parent / 'bin' / 'idtools'
+sys.argv[0] = str(p)
+runpy.run_path(str(p), run_name='__main__')

@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import urllib.parse
+import urllib.request
+from shutil import which
+
+CACHE = {}
+CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+MAX_CHUNK = 3500
+
+
+def load_cache():
+    try:
+        with open(CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            CACHE.update({k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)})
+    except Exception:
+        pass
+
+
+def save_cache():
+    try:
+        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+        # keep cache bounded
+        items = list(CACHE.items())[-4000:]
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(dict(items), f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def strip_ansi(s: str) -> str:
+    return ANSI_RE.sub("", s)
+
+
+def is_translatable(s: str) -> bool:
+    t = s.strip()
+    if not t:
+        return False
+    # skip mostly symbols/numbers
+    letters = sum(ch.isalpha() for ch in t)
+    if letters < 2:
+        return False
+    # skip if already mostly non-ascii (likely already Indonesian/other)
+    ascii_letters = sum(("a" <= ch.lower() <= "z") for ch in t)
+    if ascii_letters == 0:
+        return False
+    return True
+
+
+def protect_text(s: str):
+    # protect URLs, paths, flags, numbers-heavy tokens to reduce mangling
+    repl = {}
+    i = 0
+
+    def sub(pattern, text):
+        nonlocal i
+        def _r(m):
+            nonlocal i
+            key = f"__IDT{i}__"
+            i += 1
+            repl[key] = m.group(0)
+            return key
+        return re.sub(pattern, _r, text)
+
+    out = s
+    out = sub(r"https?://\S+", out)
+    out = sub(r"(?:/[A-Za-z0-9._+\-]+)+/?", out)
+    out = sub(r"\b[A-Za-z0-9._+\-]+/[A-Za-z0-9._+\-/]+\b", out)
+    out = sub(r"\b--?[A-Za-z0-9][A-Za-z0-9._\-]*(?:=[^\s]+)?", out)
+    out = sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", out)
+    out = sub(r"\b[A-Fa-f0-9]{8,}\b", out)
+    return out, repl
+
+
+def restore_text(s: str, repl: dict) -> str:
+    out = s
+    for k, v in repl.items():
+        out = out.replace(k, v)
+    return out
+
+
+def translate_chunk(text: str, sl: str, tl: str, timeout: float) -> str:
+    if text in CACHE:
+        return CACHE[text]
+    q = urllib.parse.quote(text)
+    url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={urllib.parse.quote(sl)}&tl={urllib.parse.quote(tl)}&dt=t&q={q}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 idtools/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    parts = []
+    for item in data[0] or []:
+        if item and isinstance(item[0], str):
+            parts.append(item[0])
+    result = "".join(parts) if parts else text
+    CACHE[text] = result
+    return result
+
+
+def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
+    if not is_translatable(text):
+        return text
+    # preserve leading/trailing whitespace
+    m = re.match(r'^(\s*)(.*?)(\s*)$', text, re.DOTALL)
+    if not m:
+        return text
+    lead, body, tail = m.groups()
+    if not is_translatable(body):
+        return text
+    protected, repl = protect_text(body)
+    # chunk by lines if too big
+    if len(protected) <= MAX_CHUNK:
+        chunks = [protected]
+    else:
+        chunks = []
+        buf = ""
+        for line in protected.splitlines(keepends=True):
+            if len(buf) + len(line) > MAX_CHUNK and buf:
+                chunks.append(buf)
+                buf = line
+            else:
+                buf += line
+        if buf:
+            chunks.append(buf)
+    out_parts = []
+    for ch in chunks:
+        try:
+            out_parts.append(translate_chunk(ch, sl, tl, timeout))
+        except Exception:
+            out_parts.append(ch)
+    translated = restore_text("".join(out_parts), repl)
+    return lead + translated + tail
+
+
+class Translator:
+    def __init__(self, sl: str, tl: str, timeout: float, enabled: bool = True):
+        self.sl = sl
+        self.tl = tl
+        self.timeout = timeout
+        self.enabled = enabled
+        self.lock = threading.Lock()
+        self.pending = ""
+        self.last_save = time.time()
+
+    def process(self, data: bytes, is_tty_out: bool):
+        text = data.decode("utf-8", errors="replace")
+        if not self.enabled:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            return
+        # normalize CR
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        self.pending += text
+        lines = re.split(r'(\n)', self.pending)
+        # keep last incomplete fragment in pending
+        if lines and not lines[-1].endswith('\n'):
+            self.pending = lines.pop()
+        else:
+            self.pending = ""
+        out = []
+        for part in lines:
+            if part == "\n":
+                out.append(part)
+                continue
+            if part == "":
+                continue
+            clean = strip_ansi(part)
+            try:
+                translated = translate_text(clean, self.sl, self.tl, self.timeout)
+            except Exception:
+                translated = clean
+            out.append(translated)
+        if out:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+            now = time.time()
+            if now - self.last_save > 10:
+                with self.lock:
+                    save_cache()
+                self.last_save = now
+
+    def flush(self):
+        if self.pending:
+            clean = strip_ansi(self.pending)
+            try:
+                translated = translate_text(clean, self.sl, self.tl, self.timeout) if self.enabled else clean
+            except Exception:
+                translated = clean
+            sys.stdout.write(translated)
+            sys.stdout.flush()
+            self.pending = ""
+        with self.lock:
+            save_cache()
+
+
+def run_pty(cmd, sl, tl, timeout, enabled):
+    master, slave = pty.openpty()
+    env = os.environ.copy()
+    env.setdefault("TERM", "xterm-256color")
+    env.setdefault("LANG", "C.UTF-8")
+    env.setdefault("LC_ALL", "C.UTF-8")
+    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+    os.close(slave)
+    tr = Translator(sl, tl, timeout, enabled)
+    stdin_fd = sys.stdin.fileno()
+    stdout_is_tty = sys.stdout.isatty()
+    # set stdin raw-ish not handled; we just pass bytes through
+    try:
+        while True:
+            fds = [master]
+            if sys.stdin.isatty():
+                fds.append(stdin_fd)
+            try:
+                r, _, _ = select.select(fds, [], [], 0.2)
+            except Exception:
+                r = []
+            if master in r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    break
+                tr.process(data, stdout_is_tty)
+            if stdin_fd in r:
+                try:
+                    inp = os.read(stdin_fd, 65536)
+                except OSError:
+                    inp = b""
+                if inp:
+                    try:
+                        os.write(master, inp)
+                    except OSError:
+                        pass
+            if proc.poll() is not None:
+                # drain remaining
+                while True:
+                    r2, _, _ = select.select([master], [], [], 0.05)
+                    if not r2:
+                        break
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        break
+                    tr.process(data, stdout_is_tty)
+                break
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    finally:
+        tr.flush()
+        try:
+            os.close(master)
+        except Exception:
+            pass
+    return proc.wait()
+
+
+def run_pipe(cmd, sl, tl, timeout, enabled):
+    env = os.environ.copy()
+    env.setdefault("LANG", "C.UTF-8")
+    env.setdefault("LC_ALL", "C.UTF-8")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=False, bufsize=0)
+    tr = Translator(sl, tl, timeout, enabled)
+    assert proc.stdout is not None
+    try:
+        while True:
+            data = proc.stdout.read(4096)
+            if not data:
+                break
+            tr.process(data, False)
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    finally:
+        tr.flush()
+    return proc.wait()
+
+
+
+def in_termux():
+    return bool(os.environ.get("TERMUX_VERSION") or os.path.exists("/data/data/com.termux/files/usr"))
+
+
+def in_parrot():
+    return os.path.exists("/usr/share/parrot-defaults") or os.environ.get("PARROTOS", "") != "" or os.path.exists("/etc/parrot-version")
+
+
+def resolve_command(cmd, mode):
+    """mode: auto|local|parrot|termux"""
+    if not cmd:
+        return cmd
+    if mode == "local":
+        return cmd
+    if mode == "parrot":
+        if in_parrot():
+            return cmd
+        if which("proot-distro"):
+            return ["proot-distro", "login", "parrot", "--user", "parrot", "--"] + cmd
+        return cmd
+    if mode == "termux":
+        return cmd
+    # auto
+    exe = cmd[0]
+    if os.path.isabs(exe) or "/" in exe:
+        if os.path.exists(exe) or in_parrot():
+            return cmd
+        if in_termux() and which("proot-distro"):
+            return ["proot-distro", "login", "parrot", "--user", "parrot", "--"] + cmd
+        return cmd
+    if which(exe):
+        return cmd
+    if in_termux() and which("proot-distro"):
+        return ["proot-distro", "login", "parrot", "--user", "parrot", "--"] + cmd
+    return cmd
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="idtools",
+        description="Jalankan alat apa pun dan terjemahkan keluarannya ke Bahasa Indonesia (mendukung Termux, Parrot OS, Kali Linux).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""
+Contoh:
+  idtools nmap --help
+  idtools sqlmap -h
+  idtools msfconsole
+  idtools -- msfconsole -q -x "db_status; exit -y"
+  idtools --mode parrot -- nuclei -h
+  idtools --no-translate nmap -h
+  idtools --shell   (shell interaktif dengan terjemahan output)
+
+Catatan:
+- Mode auto (default): jika perintah tidak ada di Termux, otomatis dijalankan di dalam Parrot OS.
+- Output/hasil alat diterjemahkan baris demi baris ke Bahasa Indonesia (butuh internet).
+- Untuk alat interaktif (msfconsole, sqlmap shell, dll) tetap bisa dipakai; output tampil terjemahan.
+"""))
+    ap.add_argument("--from", dest="sl", default="en", help="Bahasa sumber (default: en)")
+    ap.add_argument("--to", dest="tl", default="id", help="Bahasa target (default: id)")
+    ap.add_argument("--timeout", type=float, default=8.0, help="Timeout jaringan per permintaan detik (default: 8)")
+    ap.add_argument("--no-translate", action="store_true", help="Jangan terjemahkan, hanya jalankan perintah")
+    ap.add_argument("--pipe", action="store_true", help="Paksa mode pipe (non-interaktif), bukan PTY")
+    ap.add_argument("--shell", action="store_true", help="Buka shell interaktif yang diterjemahkan")
+    ap.add_argument("--mode", choices=["auto", "local", "parrot", "termux"], default="auto", help="auto=deteksi otomatis (default), parrot=paksa jalan di Parrot, local/termux=jalankan lokal")
+    ap.add_argument("--version", action="version", version="idtools 1.1.0")
+    ap.add_argument("command", nargs=argparse.REMAINDER, help="Perintah yang akan dijalankan. Gunakan -- sebelum perintah jika perlu.")
+    args = ap.parse_args()
+
+    load_cache()
+    cmd = args.command or []
+    if cmd[:1] == ["--"]:
+        cmd = cmd[1:]
+    if args.shell:
+        shell = os.environ.get("SHELL") or (which("bash") or which("sh") or "/bin/sh")
+        cmd = [shell, "-i"]
+    if not cmd:
+        ap.print_help()
+        return 2
+
+    real_cmd = resolve_command(cmd, args.mode)
+    enabled = not args.no_translate
+    use_pipe = args.pipe or (not sys.stdout.isatty() and not sys.stdin.isatty())
+    if sys.stdin.isatty() and sys.stdout.isatty() and not args.pipe:
+        use_pipe = False
+    try:
+        if use_pipe:
+            rc = run_pipe(real_cmd, args.sl, args.tl, args.timeout, enabled)
+        else:
+            rc = run_pty(real_cmd, args.sl, args.tl, args.timeout, enabled)
+    finally:
+        save_cache()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
