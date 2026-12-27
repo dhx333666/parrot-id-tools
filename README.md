@@ -42,7 +42,7 @@ hydra -h | hashcat -h | john -h | nikto -h | ffuf -h ...  # semua Bahasa Indones
 ### Parrot OS / Kali Linux (semua user)
 ```bash
 sudo apt update && sudo apt install -y python3 git
-git clone https://github.com/<USERNAME>/parrot-id-tools.git
+git clone https://github.com/dhx333666/parrot-id-tools.git
 cd parrot-id-tools
 sudo bash install.sh
 source /etc/profile.d/idtools.sh   # atau buka terminal baru
@@ -52,7 +52,7 @@ Shim system-wide dipasang di `/usr/local/share/idtools/shims` dan diaktifkan unt
 ### Termux (Android)
 ```bash
 pkg update && pkg install -y python git
-git clone https://github.com/<USERNAME>/parrot-id-tools.git
+git clone https://github.com/dhx333666/parrot-id-tools.git
 cd parrot-id-tools
 bash install.sh
 source ~/.bashrc
