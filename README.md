@@ -27,7 +27,11 @@ hydra -h | hashcat -h | john -h | nikto -h | ffuf -h ...  # semua Bahasa Indones
 ## Cara kerja
 1. Installer membuat satu shim per executable di direktori shim, lalu menempatkannya **paling depan di `PATH`**.
 2. Saat Anda mengetik `nuclei -u ...`, shim menjalankan `idtools` yang menangkap stdout & stderr (PTY untuk alat interaktif seperti `msfconsole`, pipe untuk non-interaktif).
-3. Teks diterjemahkan **per-batch dalam satu permintaan** ke Bahasa Indonesia via Google Translate endpoint (cache permanen per baris agar makin cepat), dengan **perlindungan** untuk:
+3. Teks diterjemahkan **per-batch dalam satu permintaan** ke Bahasa Indonesia dengan **ladder penerjemahan**:
+   - **Frasa siap pakai Bahasa Indonesia sehari-hari** (`Cara pakai:`, `Opsi:`, `Cara pakai: nuclei [opsi]`, `Host aktif`, `Pemindaian selesai dalam ... Ditemukan N temuan`, `Terhubung ke msf (jenis koneksi: postgresql).`, port `terbuka/tertutup`, `port`, `host`, `templat`, `muatan`, dll.) — tidak kaku seperti terjemahan kata-per-kata.
+   - **Google Translate** (`gtx`, cadangan `dict-chrome-ex` bila kena 429) + **perapian pasca-terjemahan** agar istilah tetap natural.
+   - **Cache permanen per baris** + **kamus istilah CLI/keamanan lokal** saat offline/429.
+   - **Perlindungan** untuk:
    - kode warna/ANSI, URL, path, flag (`-u`, `--help`), alamat IP, hex, `key=value`, tag HTML/XML, JSON;
    - **alias yang Anda pasang sendiri** (mis. `alias nuclei='nuclei -duc'` ikut diteruskan ke shim).
 4. Variabel `IDTOOLS_ACTIVE=1` mencegah terjemahan berulang saat sebuah tool memanggil tool lain.

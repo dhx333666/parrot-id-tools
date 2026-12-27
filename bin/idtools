@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from shutil import which
 
-VERSION = "2.5.1"
+VERSION = "3.0.1"
 CACHE = {}
 CACHE_PATH = os.path.expanduser("~/.cache/idtools/translate-cache.json")
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -126,6 +126,7 @@ def protect_text(s: str):
     out = sub(r"(?<![\w-])--?[A-Za-z0-9][A-Za-z0-9._\-+]*(?:=[^\s]+)?", out)
     out = sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", out)
     out = sub(r"\b[A-Fa-f0-9]{8,}\b", out)
+    out = sub(r"\b\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?\b", out)  # versi/desimal tetap titik
     # nama perintah pada baris Usage/Sintaks tidak boleh diterjemahkan
     def _usage(m):
         nonlocal i
@@ -134,6 +135,7 @@ def protect_text(s: str):
         repl[key] = m.group(2)
         return m.group(1) + key
     out = re.sub(r"(?i)(\b(?:usage|penggunaan|sintaks)\s*:\s*)([A-Za-z0-9_.\-/]+)(?=\s|\[|$)", _usage, out)
+    out = sub(_TOOL_RE, out)
     return out, repl
 
 
@@ -148,27 +150,28 @@ def translate_chunk(text: str, sl: str, tl: str, timeout: float) -> str:
     if text in CACHE:
         return CACHE[text]
     q = urllib.parse.quote(text)
-    url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={urllib.parse.quote(sl)}&tl={urllib.parse.quote(tl)}&dt=t&q={q}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 idtools/2.4"})
-    import urllib.error
+    slq, tlq = urllib.parse.quote(sl), urllib.parse.quote(tl)
+    providers = [
+        (f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={slq}&tl={tlq}&dt=t&q={q}",
+         lambda d: "".join(item[0] for item in (d[0] or []) if item and isinstance(item[0], str))),
+        (f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={slq}&tl={tlq}&q={q}",
+         lambda d: d if isinstance(d, str) else "".join(
+             item[0] if isinstance(item, list) else str(item) for item in (d or []) if item)),
+    ]
     last = None
-    for attempt in range(2):
+    for url, parse in providers:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 idtools/2.5"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            parts = [item[0] for item in (data[0] or []) if item and isinstance(item[0], str)]
-            result = "".join(parts) if parts else text
-            CACHE[text] = result
-            return result
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                raise  # rate limit: jangan mengulang, pakai cache/kamus darurat
-            last = e
+                raw = resp.read().decode("utf-8", errors="replace")
+            result = parse(json.loads(raw)) if raw.lstrip().startswith(("[", "{")) else raw
+            if result and result.strip():
+                CACHE[text] = result
+                return result
         except Exception as e:
             last = e
-        if attempt == 0:
-            time.sleep(0.3)
-    raise last
+            continue  # coba provider berikutnya (mis. gtx kena 429 -> dict-chrome-ex)
+    raise last if last else RuntimeError("semua provider gagal")
 
 
 def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
@@ -181,6 +184,7 @@ def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
     if not is_translatable(body):
         return text
     protected, repl = protect_text(body)
+    protected, _ = pre_naturalize(protected, repl, len(repl))
     if len(protected) <= MAX_CHUNK:
         chunks = [protected]
     else:
@@ -199,46 +203,178 @@ def translate_text(text: str, sl: str, tl: str, timeout: float) -> str:
             out.append(translate_chunk(ch, sl, tl, timeout))
         except Exception:
             out.append(ch)
-    return lead + restore_text("".join(out), repl) + tail
+    return lead + post_naturalize(restore_text("".join(out), repl)) + tail
 
 
-# Kamus darurat saat layanan terjemahan sibuk (429) atau offline
+# Nama alat yang TIDAK boleh diterjemahkan (nuclei != inti, dll.)
+TOOL_NAMES = {
+    "nuclei", "nmap", "sqlmap", "msfconsole", "msfvenom", "msfdb", "metasploit",
+    "hydra", "hashcat", "john", "nikto", "ffuf", "gobuster", "dirsearch", "dirb",
+    "dirbuster", "wpscan", "wafw00f", "whatweb", "masscan", "rustscan", "amass",
+    "subfinder", "httpx", "dnsx", "naabu", "katana", "dalfox", "xsstrike", "commix",
+    "burpsuite", "nessus", "openvas", "acunetix", "netcat", "socat", "tcpdump",
+    "tshark", "wireshark", "aircrack-ng", "airodump-ng", "aireplay-ng", "hashid",
+    "crunch", "cupp", "gophish", "setoolkit", "ettercap", "bettercap", "responder",
+    "impacket", "crackmapexec", "bloodhound", "sliver", "mimikatz", "linpeas",
+    "winpeas", "exploitdb", "searchsploit", "curl", "wget", "aria2c", "axel",
+    "openssl", "gpg", "ssh", "scp", "rsync", "hping3", "scapy", "massdns",
+    "fierce", "dnsenum", "theharvester", "maltego", "recon-ng", "spiderfoot",
+    "shodan", "censys", "feroxbuster", "paramspider", "arjun", "jaeles", "xray",
+    "vuls", "lynis", "chkrootkit", "rkhunter", "clamav", "yara", "volatility",
+    "autopsy", "binwalk", "foremost", "exiftool", "steghide", "radare2", "ghidra",
+    "frida", "objection", "apktool", "jadx", "drozer", "mobsf", "idtools",
+    "parrot", "kali", "termux", "proot-distro",
+}
+_TOOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_/\-])(" + "|".join(re.escape(x) for x in sorted(TOOL_NAMES, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])", re.I)
+
+# Frasa bahasa Inggris umum di output CLI -> langsung ke Indonesian yang natural.
+# Diterapkan SEBELUM terjemahan mesin dan dilindungiplaceholder agar tidak diubah lagi.
+EN_PHRASES = [
+    (r"\bUsage:\s*", "Cara pakai: "),
+    (r"\bOptions:\s*", "Opsi: "),
+    (r"\bFlags:\s*", "Opsi: "),
+    (r"\bPilihan:\s*", "Opsi: "),
+    (r"\bExamples?:\s*", "Contoh: "),
+    (r"\bDescription:\s*", "Keterangan: "),
+    (r"\bAuthor:\s*", "Penulis: "),
+    (r"\bVersion:\s*", "Versi: "),
+    (r"\bName:\s*", "Nama: "),
+    (r"\bDefault:\s*", "Nilai bawaan: "),
+    (r"\bRequired:\s*", "Wajib: "),
+    (r"\bOptional:\s*", "Opsional: "),
+    (r"\bWarning:\s*", "Peringatan: "),
+    (r"\bError:\s*", "Kesalahan: "),
+    (r"\bCommon:\s*", "Umum: "),
+    (r"\bGeneral:\s*", "Umum: "),
+    (r"\bMisc(?:ellaneous)?:\s*", "Lain-lain: "),
+    (r"\bTarget(?:s)?:\s*", "Target: "),
+    (r"\bOutput:\s*", "Keluaran: "),
+    (r"\bInput:\s*", "Masukan: "),
+    (r"\bHelp:\s*", "Bantuan: "),
+    (r"\bPostgreSQL DB\b", "PostgreSQL"),
+    (r"\bFuzz Faster U Fool\b", "Fuzz Faster U Fool"),
+    (r'"Name: Value"', '"Nama: Nilai"'),
+    (r"\bHTTP OPTIONS:\s*", "Opsi HTTP: "),
+    (r"\bNmap scan report for\b", "Laporan pemindaian Nmap untuk"),
+    (r"\bStarting persistent handler\.\.\.", "Memulai handler persisten..."),
+    (r"\bStarting ([\w-]+)\b", r"Memulai \1"),
+    (r"\bHost is up \(([^)]*)\)\.", r"Host aktif (\1)."),
+    (r"\bHost is down\b", "Host tidak aktif"),
+    (r"\bScan completed in ([0-9.,]+\s*(?:ms|msecs?|s|seconds?|minutes?))\.\s*(\d+)\s*(?:matches|results|findings|vulnerabilities|issues)\s*found\.",
+     r"Pemindaian selesai dalam \1. Ditemukan \2 temuan."),
+    (r"\b(\d+)\s*(?:matches|results|findings|vulnerabilities|issues)\s*found\b", r"ditemukan \1 temuan"),
+    (r"\bCurrent ([\w-]+) version:\s*", r"Versi \1 saat ini: "),
+    (r"\bNew templates added in latest release:\s*(\d+)", r"Templat baru pada rilis terakhir: \1"),
+    (r"\bTemplates loaded for current scan:\s*(\d+)", r"Templat yang dimuat untuk pemindaian ini: \1"),
+    (r"\bTargets loaded for current scan:\s*(\d+)", r"Target yang dimuat untuk pemindaian ini: \1"),
+    (r"\bremove ['\"]?([^'\"\s]+)['\"]? flag to enable update checks",
+     r"hapus opsi \1 untuk mengaktifkan pengecekan pembaruan"),
+    (r"\bHTTP connections:\s*(\d+)\s*total,\s*(\d+)\s*new,\s*(\d+)\s*reused",
+     r"Koneksi HTTP: \1 total, \2 baru, \3 dipakai ulang"),
+    (r"\bStarting (Nmap|Nikto|Hydra|Hashcat|sqlmap|Metasploit)\b", r"Memulai \1"),
+    (r"\bNmap done:\s*", "Nmap selesai: "),
+    (r"\b(\d+)\s*IP address(?:es)?\s*\((\d+)\s*host(?:s)?\s*up\)\s*scanned in ([0-9.,]+\s*\w+)",
+     r"\1 alamat IP (\2 host aktif) dipindai dalam \3"),
+    (r"\bNot shown:\s*(\d+)\s*closed ports", r"Tidak ditampilkan: \1 port tertutup"),
+    (r"\bPORT\s+STATE\s+SERVICE\s+VERSION\b", "PORT    STATUS   LAYANAN   VERSI"),
+    (r"\bService detection performed\. Please report any incorrect results at",
+     "Deteksi layanan selesai. Silakan laporkan hasil yang tidak tepat di"),
+    (r"\bConnected to (\w+)\. Connection type: (\w+)\.", r"Terhubung ke \1 (jenis koneksi: \2)."),
+    (r"\bPermission denied\b", "Izin ditolak"),
+    (r"\bConnection refused\b", "Koneksi ditolak"),
+    (r"\bConnection timed out\b", "Koneksi waktu habis"),
+    (r"\bNo such file or directory\b", "Berkas atau direktori tidak ditemukan"),
+    (r"\bfailed to run command\b", "gagal menjalankan perintah"),
+    (r"\bYour ([\w-]+) version is outdated\b", r"Versi \1 Anda sudah usang"),
+    (r"\bUse (-?[\w]+) for help\b", r"Gunakan \1 untuk bantuan"),
+]
+_EN_PHRASE_RES = [(re.compile(p, re.I), r) for p, r in EN_PHRASES]
+# frasa panjang/spesifik lebih dulu agar tidak "kalah" dengan judul umum (mis. "Version:")
+_EN_PHRASE_RES.sort(key=lambda pr: 0 if " " in pr[0].pattern else 1)
+
+
+def localize_units(s: str) -> str:
+    s = re.sub(r"(?i)\bmilliseconds?\b", "milidetik", s)
+    s = re.sub(r"(?i)\bseconds?\b", "detik", s)
+    s = re.sub(r"(?i)\blatency\b", "latensi", s)
+    return s
+
+# Perbaikan setelah terjemahan mesin agar tidak kaku / salah istilah
+ID_FIXES = [
+    (r"\bPenggunaan:", "Cara pakai:"),
+    (r"\bPilihan:", "Opsi:"),
+    (r"\bBendera:", "Opsi:"),
+    (r"\bbendera\b", "opsi"),
+    (r"\bBendera\b", "Opsi"),
+    (r"\bporta\b", "port"),
+    (r"\bPorta\b", "Port"),
+    (r"\btuan rumah\b", "host"),
+    (r"\bTuan Rumah\b", "Host"),
+    (r"\bTuan rumah\b", "Host"),
+    (r"\bkecocokan\b", "temuan"),
+    (r"\bKecocokan\b", "Temuan"),
+    (r"\bdigunakan kembali\b", "dipakai ulang"),
+    (r"\bNyalakan tampilan/off\b", "Aktifkan/nonaktifkan tampilan"),
+    (r"\bNyalakan/off\b", "Aktifkan/nonaktifkan"),
+    (r"\bDapat meneruskan\b", "Bisa memasukkan"),
+    (r"\bPindai selesai di\b", "Pemindaian selesai dalam"),
+    (r"\bScan selesai di\b", "Pemindaian selesai dalam"),
+    (r"\bdi ([0-9]+(?:[.,][0-9]+)?\s*(?:ms|detik|milidetik))", r"dalam \1"),
+    (r"\bsebelum penghentian otomatis\b", "sebelum dihentikan otomatis"),
+    (r"\bVersi inti\b", "Versi nuclei"),
+    (r"\bSaat ini nuclei versi\b", "Versi nuclei saat ini"),
+    (r"\bJenis Pemindaian\b", "Jenis pemindaian"),
+    (r"\bSPESIFIKASI SASARAN\b", "TARGET PEMINDAIAN"),
+    (r"\bPENEMUAN TUAN RUMAH\b", "PENEMUAN HOST"),
+    (r"\bKamus kata\b", "Daftar kata"),
+    (r"^HTTP Opsi:", "Opsi HTTP:"),
+    (r"\(default\)", "(bawaan)"),
+    (r"^(\d{1,5}/(?:tcp|udp))\s+buka\b", r"\1 terbuka"),
+]
+_ID_FIX_RES = [(re.compile(p, re.I if p == r"\bdi ([0-9]+(?:[.,][0-9]+)?\s*(?:ms|detik|milidetik))" else 0), r)
+               for p, r in ID_FIXES]
+
+# Kamus istilah CLI/keamanan sehari-hari (dipakai saat offline / 429)
 GLOSSARY = {
-    "usage": "penggunaan", "options": "opsi", "flags": "bendera", "examples": "contoh",
-    "example": "contoh", "description": "deskripsi", "author": "penulis", "version": "versi",
-    "name": "nama", "default": "bawaan", "required": "wajib", "optional": "opsional",
-    "target": "target", "targets": "target", "host": "host", "hosts": "host",
-    "port": "porta", "ports": "porta", "scan": "pindai", "scanner": "pemindai",
-    "scanning": "memindai", "started": "dimulai", "start": "mulai", "stop": "hentikan",
-    "complete": "selesai", "completed": "selesai", "finished": "selesai",
+    "usage": "cara pakai", "options": "opsi", "flags": "opsi", "flag": "opsi",
+    "examples": "contoh", "example": "contoh", "description": "keterangan",
+    "author": "penulis", "version": "versi", "name": "nama", "default": "nilai bawaan",
+    "required": "wajib", "optional": "opsional", "target": "target", "targets": "target",
+    "host": "host", "hosts": "host", "port": "port", "ports": "port",
+    "scan": "pindai", "scanner": "pemindai", "scanning": "memindai",
+    "started": "dimulai", "start": "mulai", "stop": "hentikan", "quit": "keluar",
+    "exit": "keluar", "complete": "selesai", "completed": "selesai", "finished": "selesai",
     "open": "terbuka", "closed": "tertutup", "filtered": "terfilter",
     "unfiltered": "tidak terfilter", "detected": "terdeteksi", "found": "ditemukan",
     "warning": "peringatan", "error": "kesalahan", "failed": "gagal", "success": "berhasil",
-    "connected": "terhubung", "connection": "koneksi", "type": "jenis",
-    "enable": "aktifkan", "disable": "nonaktifkan", "enabled": "aktif", "disabled": "nonaktif",
-    "allow": "izinkan", "deny": "tolak", "select": "pilih", "selected": "dipilih",
-    "input": "masukan", "output": "keluaran", "file": "berkas", "files": "berkas",
-    "directory": "direktori", "path": "jalur", "list": "daftar", "show": "tampilkan",
-    "hide": "sembunyikan", "help": "bantuan", "verbose": "rinci", "quiet": "tenang",
-    "silent": "senyap", "timeout": "batas waktu", "attempts": "percobaan",
-    "threads": "utas", "speed": "kecepatan", "seconds": "detik", "second": "detik",
-    "milliseconds": "milidetik", "latency": "latensi", "time": "waktu",
-    "host is up": "host aktif", "report": "laporan", "summary": "ringkasan",
-    "results": "hasil", "result": "hasil", "matches": "kecocokan", "match": "kecocokan",
-    "vulnerability": "kerentanan", "vulnerabilities": "kerentanan", "severity": "tingkat keparahan",
-    "information": "informasi", "info": "info", "critical": "kritis", "high": "tinggi",
-    "medium": "sedang", "low": "rendah", "service": "layanan", "services": "layanan",
-    "state": "status", "reason": "alasan", "version": "versi", "install": "pasang",
-    "installed": "terpasang", "update": "perbarui", "updates": "pembaruan",
-    "check": "periksa", "checking": "memeriksa", "loading": "memuat", "loaded": "dimuat",
-    "sending": "mengirim", "receiving": "menerima", "request": "permintaan",
-    "response": "tanggapan", "header": "header", "headers": "header", "body": "isi",
-    "cookie": "cookie", "cookies": "cookie", "method": "metode", "url": "url",
-    "user": "pengguna", "password": "kata sandi", "login": "masuk", "logout": "keluar",
+    "connected": "terhubung", "connection": "koneksi", "connections": "koneksi",
+    "type": "jenis", "enable": "aktifkan", "disable": "nonaktifkan",
+    "enabled": "aktif", "disabled": "nonaktif", "allow": "izinkan", "deny": "tolak",
+    "select": "pilih", "selected": "dipilih", "input": "masukan", "output": "keluaran",
+    "file": "berkas", "files": "berkas", "directory": "direktori", "path": "jalur",
+    "list": "daftar", "show": "tampilkan", "hide": "sembunyikan", "help": "bantuan",
+    "verbose": "rinci", "quiet": "senyap", "silent": "senyap", "timeout": "waktu habis",
+    "attempts": "percobaan", "threads": "utas", "speed": "kecepatan",
+    "seconds": "detik", "second": "detik", "milliseconds": "milidetik",
+    "latency": "latensi", "time": "waktu", "report": "laporan", "summary": "ringkasan",
+    "results": "hasil", "result": "hasil", "matches": "temuan", "match": "temuan",
+    "vulnerability": "kerentanan", "vulnerabilities": "kerentanan",
+    "severity": "tingkat keparahan", "information": "informasi", "critical": "kritis",
+    "high": "tinggi", "medium": "sedang", "low": "rendah", "service": "layanan",
+    "services": "layanan", "state": "status", "reason": "alasan", "install": "pasang",
+    "installed": "terpasang", "update": "pembaruan", "updates": "pembaruan",
+    "check": "periksa", "checks": "pengecekan", "checking": "memeriksa",
+    "loading": "memuat", "loaded": "dimuat", "sending": "mengirim",
+    "receiving": "menerima", "request": "permintaan", "response": "tanggapan",
+    "header": "header", "headers": "header", "body": "isi", "cookie": "cookie",
+    "cookies": "cookie", "method": "metode", "url": "url", "user": "pengguna",
+    "password": "kata sandi", "login": "masuk", "logout": "keluar",
     "true": "benar", "false": "salah", "yes": "ya", "no": "tidak", "none": "tidak ada",
     "all": "semua", "and": "dan", "or": "atau", "not": "tidak", "for": "untuk",
     "from": "dari", "with": "dengan", "without": "tanpa", "to": "ke", "by": "oleh",
-    "on": "pada", "in": "di", "at": "pada", "of": "dari", "is": "adalah",
+    "on": "pada", "in": "di", "at": "pada", "of": "dari", "is": "adalah", "are": "adalah",
     "tool": "alat", "tools": "alat", "module": "modul", "modules": "modul",
     "payload": "muatan", "payloads": "muatan", "session": "sesi", "sessions": "sesi",
     "database": "basis data", "framework": "kerangka", "console": "konsol",
@@ -246,23 +382,54 @@ GLOSSARY = {
     "custom": "khusus", "general": "umum", "network": "jaringan", "local": "lokal",
     "remote": "jarak jauh", "current": "saat ini", "new": "baru", "old": "lama",
     "maximum": "maksimum", "minimum": "minimum", "number": "jumlah", "count": "jumlah",
-    "size": "ukuran", "format": "format", "type": "jenis", "key": "kunci", "value": "nilai",
-    "remove": "hapus", "checks": "pemeriksaan", "check": "periksa", "templates": "templat",
-    "template": "templat", "added": "ditambahkan", "latest": "terbaru", "release": "rilis",
-    "connections": "koneksi", "total": "total", "reused": "digunakan kembali",
-    "completed": "selesai", "separated": "dipisahkan", "colon": "titik dua",
-    "multiple": "beberapa", "are": "adalah", "accepted": "diterima", "method": "metode",
-    "use": "gunakan", "used": "digunakan", "copy": "salin", "functionality": "fungsionalitas",
-    "cert": "sertifikat", "certificate": "sertifikat", "authentication": "autentikasi",
-    "needs": "perlu", "defined": "ditentukan", "well": "juga", "as": "sebagai",
-    "work": "bekerja", "command": "perintah", "commands": "perintah",
-    "you": "Anda", "love": "suka", "faster": "lebih cepat",
+    "size": "ukuran", "format": "format", "key": "kunci", "value": "nilai",
+    "remove": "hapus", "templates": "templat", "template": "templat",
+    "added": "ditambahkan", "latest": "terbaru", "release": "rilis",
+    "total": "total", "reused": "dipakai ulang", "separated": "dipisahkan",
+    "colon": "titik dua", "multiple": "beberapa", "accepted": "diterima",
+    "use": "gunakan", "used": "digunakan", "copy": "salin", "command": "perintah",
+    "commands": "perintah", "you": "Anda", "your": "Anda", "please": "silakan",
+    "press": "tekan", "retry": "coba ulang", "skip": "lewati", "cannot": "tidak dapat",
+    "unable": "gagal", "already": "sudah", "exists": "ada", "denied": "ditolak",
+    "unknown": "tidak diketahui", "argument": "argumen", "arguments": "argumen",
+    "performed": "dilakukan", "incorrect": "tidak tepat", "require": "memerlukan",
+    "requires": "memerlukan", "required": "wajib", "specify": "tentukan",
+    "available": "tersedia", "invalid": "tidak valid", "expected": "diharapkan",
+    "received": "diterima", "sending": "mengirim", "waiting": "menunggu",
+    "done": "selesai", "about": "tentang", "through": "melalui", "between": "antara",
 }
-_GLOSSARY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(" + "|".join(
-    re.escape(k) for k in sorted(GLOSSARY, key=len, reverse=True)) + r")(?![A-Za-z0-9_])")
+_GLOSSARY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_/])(" + "|".join(
+    re.escape(k) for k in sorted(GLOSSARY, key=len, reverse=True)) + r")(?![A-Za-z0-9_/])")
 
 
-def offline_fallback(text: str) -> str:
+def post_naturalize(text: str) -> str:
+    """Rapikan terjemahan mesin agar terdengar natural di kalangan pengguna Indonesia."""
+    for pat, rep in _ID_FIX_RES:
+        text = pat.sub(rep, text)
+    return "\n".join(ln.rstrip() for ln in text.split("\n"))
+
+
+def pre_naturalize(text: str, repl: dict, next_id: int):
+    """Ganti frasa Inggris umum dengan Indonesian natural, lalu lindungi placeholder."""
+    def _sub(m):
+        nonlocal next_id
+        raw = m.group(0)
+        tmp = m.expandf(rep) if hasattr(m, "expandf") else m.expand(rep)
+        tmp = localize_units(tmp)
+        key = f"__IDT{next_id}__"
+        next_id += 1
+        repl[key] = tmp
+        return key
+    for pat, rep in _EN_PHRASE_RES:
+        text = pat.sub(_sub, text)
+    return text, next_id
+
+
+def offline_fallback(text: str, do_phrases: bool = True) -> str:
+    if do_phrases:
+        p, r = protect_text(text)
+        p, _ = pre_naturalize(p, r, len(r))
+        text = restore_text(p, r)
     def _r(m):
         w = m.group(0)
         rep = GLOSSARY.get(w.lower(), w)
@@ -271,7 +438,7 @@ def offline_fallback(text: str) -> str:
         if w[:1].isupper():
             return rep[:1].upper() + rep[1:]
         return rep
-    return _GLOSSARY_RE.sub(_r, text)
+    return post_naturalize(_GLOSSARY_RE.sub(_r, text))
 
 
 def translate_batch(lines, sl, tl, timeout):
@@ -283,8 +450,9 @@ def translate_batch(lines, sl, tl, timeout):
             out[idx] = ln
             continue
         p, r = protect_text(ln)
+        p, _ = pre_naturalize(p, r, len(r))
         if p in CACHE:
-            out[idx] = restore_text(CACHE[p], r)
+            out[idx] = post_naturalize(restore_text(CACHE[p], r))
         else:
             tasks.append((idx, p, r))
     pos = 0
@@ -313,7 +481,7 @@ def translate_batch(lines, sl, tl, timeout):
             for gidx, (orig_idx, p, r) in enumerate(group):
                 back = re.sub(rf"__IDTB{gidx}_(\d+)__", r"__IDT\1__", parts[gidx])
                 CACHE[p] = back
-                out[orig_idx] = restore_text(parts[gidx], repl)
+                out[orig_idx] = post_naturalize(restore_text(parts[gidx], repl))
         pos += len(group)
     return out
 
